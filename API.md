@@ -273,7 +273,7 @@ GET /api/history/next?after=1441480.1&timeout=20&limit=1000
 | `GET /api/openocd/configs` | 列出可选 OpenOCD 配置：`?root=<根目录>&arch=cw32|riscv`，返回 `interfaces[]/targets[]`（name+绝对 path）、默认 interface/target、exe/scripts |
 | `POST /api/sources` | 新建输入源：`{"label":"主控","kind":"openocd|attach|sim","profile":"DR2159","rate":200,"connection":{"serial":"...","iface":"cmsis-dap-v1.cfg"}}`；`connection.serial` 决定用哪颗探针。同一 serial 已被在连的源占用时，再连会返回明确错误（不会让两个 OpenOCD 抢同一颗探针） |
 | `POST /api/sources/import` | multipart：`axf`（必填）+ `table`（SVD/JSON 可选）+ `name/mcu/kind/rate/serial/host/port`；**不切换当前机型**，直接新建 profile 并绑定为新源 |
-| `POST /api/sources/<id>/connect` | 连接指定源；body 同旧 `/api/connect`（mode/arch/target/iface/serial/host/port） |
+| `POST /api/sources/<id>/connect` | 连接指定源；body 同旧 `/api/connect`（mode/arch/target/iface/serial/host/port）。失败返回 500 + `error`，**同时写入该源 `status.error`**，前端把它显示在对应的调试器/源卡片上 |
 | `POST /api/sources/<id>/disconnect` | 断开指定源；其它源继续采样 |
 | `DELETE /api/sources/<id>` | 移除源并从融合列中删掉它的信号 |
 | `GET /api/record.csv` | 后端录制 CSV（需要先 POST `/api/record` 开启）；`?ids=a,b` 选列，未命中任何列时回退为全部录制列，不会只导出 `t_ms` |
@@ -300,7 +300,7 @@ GET /api/history/next?after=1441480.1&timeout=20&limit=1000
 | `POST /api/catalog/reload` | 从当前机型的源 AXF/SVD 重建 signals.json；请求体带 `axf`/`svd`/`header`/`table`/`map` 路径时等价于 `POST /api/catalog/axf` |
 | `POST /api/profiles/switch` | `{"id":"LKS32-FOC"}` 切换机型；返回 `catalog/config/profile(s)`，会断开调试源 |
 | `POST /api/profiles/create` | `{"name":"N32G003","base":"DR1152"}` 复制指定/当前机型为新机型并切换（“新建副本”入口） |
-| `POST /api/profiles/config` | `{"config":{...},"manual":true}` 保存前端工程快照到 `profiles/<ID>/config.json` |
+| `POST /api/profiles/config` | `{"config":{...},"manual":true}` 保存前端工程快照到 `profiles/<ID>/config.json`。只保留绑定该机型的源（`source -> profile` 归属）的通道；`default::` / 无 source 的旧行放行，其它源的跨源行会被服务端过滤，避免多源同屏时把 `[SPEED] rpm` 写进 N32G003 配置 |
 | `POST /api/profiles/build` | `{"id":"LKS32-FOC"}` 重建该机型符号表；返回新 `catalog/counts` |
 | `POST /api/read` | `{"addr":..., "size":1\|2\|4, "signed":bool, "float":bool?, "bit":[shift,width]?}` 读一次（不加入采样），返回 `value/word`；浮点变量传 `float:true`（或 `type:"float"`），按 IEEE754 float32 解码 |
 | `POST /api/reginfo/import` | `{"model":"LKS32MC07x","entries":[...]}` 独立导入寄存器描述；写到 `web/mcu/<model>.info.json` |
@@ -365,23 +365,30 @@ curl -s -X POST http://127.0.0.1:8765/api/write \
   `magic/version/channels/seq/start_ms/count` 头 + int32 时间偏移 + int32 样本矩阵。
   写入用临时文件 + `os.replace` 原子替换。块在满 `block_points`（默认 2000）、
   最长 5 秒、或采样停止/结束时落盘（低速率下最多积压 5 秒）。
-- 退出/断开/换通道：未保存会话标记 `clearable=true`；下次启动优先删除。
-- 容量满：先删 clearable 会话 → 再按创建时间删最旧 saved 会话 → 最后裁当前活动
+- 退出/断开/换通道：未保存会话标记 `clearable=true`，但**启动时不再删除**，
+  而是作为历史会话保留（默认最近 24 个，`--record-cache-keep` 可配）。每个会话有
+  独立 `uid`（= 目录名 `session-...`），并绑定当时固定的信号列、机型
+  `machine` 和前端配置快照 `config`（`/api/profiles/config` 保存的那套行/颜色/轴）。
+- 容量满：先删未固定会话 → 再按创建时间删最旧 `saved` 会话 → 最后裁当前活动
   会话最旧块（保留最新块；当前正在写入的块绝不删）。单块即超限时短暂超限并记录
   `error`。保存只写本地 `saved=true` 标记，不做云上传。
 
 ```text
-GET  /api/record-cache                    # 当前会话 info（start/end/count/saved/clearable/size/limit）
-GET  /api/record-cache/overview?max_points=2000
-                                          # 当前会话每桶每通道 min/max（并 flush 当前尾巴）
-GET  /api/record-cache/window?start=&end=&max_points=20000
-                                          # 当前会话时间窗原始样本；超 max_points 时等步长抽稀
-POST /api/record-cache/save               # 标记当前会话 saved=true, clearable=false
+GET  /api/record-cache[?session=<uid>]    # info（start/end/count/saved/recovered/machine/session/view/live_session）
+GET  /api/record-cache/sessions           # 历史会话列表（新→旧）：uid/created/machine/count/signals/config_rows/saved/recovered
+GET  /api/record-cache/overview?max_points=2000[&session=<uid>]
+                                          # 每桶每通道 min/max（并 flush 当前会话尾巴）
+GET  /api/record-cache/window?start=&end=&max_points=20000[&session=<uid>]
+                                          # 时间窗原始样本；超 max_points 时等步长抽稀
+POST /api/record-cache/open  {"session":"<uid>"}   # 打开某个历史会话回看（"" = 回到实时会话）
+POST /api/record-cache/save  {"session":"<uid>"}   # 固定某个会话（默认当前视图会话）
 ```
 
-`t_ms` 与 `/api/history` 一样是相对服务器启动毫秒。当前只暴露“当前会话”；
-打开旧历史（saved 旧会话列表/按会话读取）尚未实现。窗口样本的列顺序以响应里的
-`signals[]` 为准；前端按 `id` 重映射到自己的通道顺序。
+`t_ms` 与 `/api/history` 一样是相对服务器启动毫秒；**跨进程恢复的历史会话**
+（`recovered=true`）对外重定基到该会话自己的起点，即 `window/overview` 返回的
+时间从 0 开始（`t0` 字段是原来的基准）。窗口样本的列顺序以响应里的 `signals[]`
+为准；前端按 `id` 重映射到自己的通道顺序。会话里的 `config` 是当时的前端配置
+快照，用它可以把当时的固定波形（颜色/换算/单位/左右轴/分组）原样还原。
 
 ### 5.2 API 侧表 / 波 / 写 / 读
 
@@ -500,6 +507,11 @@ pane（各自 y 轴 + 主/次横向标尺）、纵向主/次网格、面积渐�
 同一个页面可以同时显示不同 AXF/寄存器表的信号。
 
 - `GET /api/sources` 看源状态；`POST /api/sources` 新建源；
+- `POST /api/sources/active {"id":"<源ID>"}`（或 `POST /api/sources/<id>/active`）
+  设“当前源”：机型卡/符号表/`profiles/<机型>/config.json` 的落盘目标都跟着它，
+  并写回 `runtime/workspace.json` 的 `primary` 和 `profiles/index.json` 的 `active`。
+  重启后按这两个记录恢复机型与当前源（先按 `active` 找绑定该机型的源，没有源
+  绑定时才把机型装到 `primary` 上），不会再退回第一个源；
 - `POST /api/sources/<id>/connect` 连接单个源；TCL 源就是 `kind:"attach"`，
   示波器 feed.py 每个端口一个源，可多个并存；
 - `POST /api/config` 新格式：

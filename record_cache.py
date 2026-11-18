@@ -19,14 +19,21 @@
 
   整个 header+payload 用 stdlib zlib 压缩后落盘，临时文件 + os.replace 原子替换。
 - 总容量默认 4 GB（可配）。超限清理顺序：
-    1. 已结束且未保存（clearable）的会话，按创建时间从旧到新；
-    2. 已保存（saved）的已结束会话，按创建时间从旧到新（即“最旧 saved 循环覆盖”）；
+    1. 已结束且未“固定”的会话，按创建时间从旧到新；
+    2. 已固定（saved）的已结束会话，按创建时间从旧到新（即“最旧 saved 循环覆盖”）；
     3. 仍超限时，裁掉当前活动会话最旧的块（保留最新 1 块，绝不删正在写入的块）。
   当前活动会话不会被整体删除；若单块就超过上限，则允许短暂超限并记录 error。
-- 正常退出/断开时未保存会话标记 ``clearable=true``；启动时直接清理 clearable
-  会话（旧历史浏览尚未实现）。已保存会话保留，供下次容量压力时按上面的顺序覆盖。
-- 本模块只暴露“当前会话”（active 或最近结束的那个）。旧会话列表/打开旧历史
-  留待后续实现；saved 会话仍留在磁盘上并计入总容量。
+- **历史会话保留**：每个会话有自己的 ``uid``（= ``id``）和当时固定的信号列
+  （``signals``）+ 机型（``machine``）+ 前端配置快照（``config``）。进程重启后
+  不再删除未固定的会话（旧行为是启动就清掉，导致“重启后看不到历史波形”）：
+  按 ``keep_sessions``（默认 24）保留最近的会话，超出后才淘汰最老的未固定会话，
+  再按上面 1/2/3 的顺序做容量清理。
+- 时间戳：会话内 ``t_ms`` 相对“录制它的那个进程”的启动时刻。跨进程恢复的会话
+  （``recovered=true``）对外统一重定基到该会话自己的起点（``t0``），这样历史会话
+  的时间轴从 0 开始，不会和当前进程的实时时间轴混在一起。
+- 会话视图：``open_session(uid)`` 只是“看旧会话”（``_view_id``），不影响正在写入的
+  活动会话；新会话开始写入时自动回到实时视图。``info()/overview()/window()``
+  默认看视图会话，可显式传 ``session=uid``。
 """
 from __future__ import annotations
 
@@ -48,6 +55,7 @@ BLOCK_HEADER = struct.Struct("<4sHHIdII")
 # magic, version, channels, block seq, start_ms, count, reserved
 DEFAULT_LIMIT_BYTES = 4096 * 1024 * 1024
 DEFAULT_BLOCK_POINTS = 2000
+DEFAULT_KEEP_SESSIONS = 24      # 保留最近多少个历史会话（含未固定的）
 DEFAULT_FLUSH_SECONDS = 5.0       # 采样停止/低速率时，半块最长等待时间
 DEFAULT_MAX_BLOCK_SECONDS = 5.0   # 连续采样时，半块最长积压时间
 QUEUE_MAX = 20000
@@ -83,6 +91,9 @@ def _signal_meta(sig: Any) -> Dict[str, Any]:
         "unit": str(get("unit") or ""),
         "float": bool(get("float")),
     }
+    key = str(get("key") or "")
+    if key:
+        out["key"] = key
     for key, default in (("scale", 1.0), ("offset", 0.0)):
         try:
             out[key] = float(get(key)) if get(key) is not None else default
@@ -93,13 +104,27 @@ def _signal_meta(sig: Any) -> Dict[str, Any]:
         val = get(key)
         if val not in (None, ""):
             out[key] = str(val)
+    # 地址/宽度/符号也存下来：会话万一没有配置快照，也能按它重建“当时的行”
+    for key, conv in (("addr", int), ("size", int)):
+        val = get(key)
+        if val is not None:
+            try:
+                out[key] = conv(val)
+            except (TypeError, ValueError):
+                pass
+    if get("signed") is not None:
+        out["signed"] = bool(get("signed"))
     return out
 
 
 def _sig_key(signals: Sequence[Dict[str, Any]]) -> Tuple[Any, ...]:
-    """信号列指纹：顺序、缩放/偏移、单位或 float 解释变化都必须换会话。"""
-    return tuple((s.get("id"), s.get("scale"), s.get("offset"), s.get("unit"),
-                  bool(s.get("float")))
+    """信号列指纹：顺序、缩放/偏移、单位或 float 解释变化都必须换会话。
+
+    用 ``key``（源ID::局部ID）优先：多源同名信号是不同列，不能因为局部名相同
+    就被当成同一列复用。
+    """
+    return tuple((s.get("key") or s.get("id"), s.get("scale"), s.get("offset"),
+                  s.get("unit"), bool(s.get("float")))
                  for s in signals)
 
 
@@ -158,10 +183,12 @@ class RecordCache:
     def __init__(self, root: Optional[str], limit_bytes: int = DEFAULT_LIMIT_BYTES,
                  block_points: int = DEFAULT_BLOCK_POINTS, enabled: bool = True,
                  logger=None, flush_seconds: float = DEFAULT_FLUSH_SECONDS,
-                 max_block_seconds: float = DEFAULT_MAX_BLOCK_SECONDS):
+                 max_block_seconds: float = DEFAULT_MAX_BLOCK_SECONDS,
+                 keep_sessions: int = DEFAULT_KEEP_SESSIONS):
         self.root = os.path.abspath(os.path.expanduser(root)) if root else ""
         self.limit_bytes = max(1024 * 1024, int(limit_bytes or DEFAULT_LIMIT_BYTES))
         self.block_points = max(10, min(50000, int(block_points or DEFAULT_BLOCK_POINTS)))
+        self.keep_sessions = max(1, min(500, int(keep_sessions or DEFAULT_KEEP_SESSIONS)))
         self.flush_seconds = max(0.05, float(flush_seconds or DEFAULT_FLUSH_SECONDS))
         self.max_block_seconds = max(1.0, float(max_block_seconds or DEFAULT_MAX_BLOCK_SECONDS))
         self.logger = logger or (lambda _msg: None)
@@ -170,9 +197,12 @@ class RecordCache:
         self._lock = threading.RLock()
         self._sessions: Dict[str, Dict[str, Any]] = {}
         self._current_id: Optional[str] = None
+        self._view_id: Optional[str] = None      # 浏览历史会话；None = 跟实时会话
         self._total_bytes = 0
         self._desired_signals: List[Dict[str, Any]] = []
         self._desired_key: Tuple[Any, ...] = ()
+        self._desired_config: Dict[str, Any] = {}
+        self._desired_machine = ""
         self._active_signals: List[Dict[str, Any]] = []
         self._active_key: Tuple[Any, ...] = ()
         self._pending: List[List[Any]] = []
@@ -200,8 +230,13 @@ class RecordCache:
             self.logger("录制缓存初始化失败: %s" % exc)
 
     # ------------------------------------------------------------ 生命周期 / 配置
-    def configure(self, signals: Sequence[Any]) -> None:
-        """采样通道配置变化时调用；下一次写入会先结束旧会话再开新会话。"""
+    def configure(self, signals: Sequence[Any], config: Optional[Dict[str, Any]] = None,
+                  machine: str = "") -> None:
+        """采样通道配置变化时调用；下一次写入会先结束旧会话再开新会话。
+
+        ``config`` / ``machine`` 是可选的“当时的前端配置/机型”，会写进会话元数据，
+        以后打开历史会话时用它还原固定波形（颜色/换算/单位/轴）。
+        """
         if not self.enabled:
             return
         meta: List[Dict[str, Any]] = []
@@ -213,6 +248,10 @@ class RecordCache:
         with self._lock:
             self._desired_signals = meta
             self._desired_key = key
+            if isinstance(config, dict) and config:
+                self._desired_config = dict(config)
+            if machine:
+                self._desired_machine = str(machine)
             rotate = bool(self._current_id and self._active_key and key != self._active_key)
         # 让 writer 尽快结束旧会话，而不是等下一批样本；不阻塞调用方。
         if rotate:
@@ -220,6 +259,46 @@ class RecordCache:
                 self._queue.put_nowait(("rotate", None))
             except queue.Full:
                 pass
+
+    def set_config(self, config: Optional[Dict[str, Any]], machine: str = "",
+                   only_if_empty: bool = False) -> None:
+        """把前端配置快照绑定到当前会话（重启后打开历史会话时还原这套波形）。
+
+        只更新元数据，不动数据块；与上一次相同则跳过写盘。
+        ``only_if_empty=True`` 时只在会话还没有配置快照时写入（用于
+        ``/api/config`` 这种较小的通道配置兜底，不覆盖真正的 profile 快照）。
+        """
+        if not self.enabled:
+            return
+        cfg = dict(config) if isinstance(config, dict) else {}
+        with self._lock:
+            if machine:
+                self._desired_machine = str(machine)
+            if cfg:
+                self._desired_config = cfg
+            sess = self._session_by_id(self._current_id)
+            if sess and sess.get("active"):
+                if only_if_empty and sess.get("config"):
+                    return
+                same = (sess.get("config") == cfg
+                        and (not machine or sess.get("machine") == str(machine)))
+                if not same:
+                    sess["config"] = cfg
+                    if self._desired_machine:
+                        sess["machine"] = self._desired_machine
+                    self._write_meta_locked(sess)
+
+    def set_machine(self, machine: str) -> None:
+        """当前机型变化时只更新“会话归属机型”，不影响通道指纹。"""
+        if not self.enabled:
+            return
+        name = str(machine or "")
+        with self._lock:
+            self._desired_machine = name
+            sess = self._session_by_id(self._current_id)
+            if sess and sess.get("active") and name and sess.get("machine") != name:
+                sess["machine"] = name
+                self._write_meta_locked(sess)
 
     def append(self, t_ms: float, values: Sequence[Any]) -> None:
         """采样线程调用：仅入队，不做文件 IO，不阻塞实时采样。"""
@@ -366,12 +445,17 @@ class RecordCache:
         return {
             "version": CACHE_VERSION,
             "id": sid,
+            "uid": sid,                 # 对外统一叫 uid（与 id 相同，稳定唯一）
+            "machine": str(self._desired_machine or ""),
+            "config": dict(self._desired_config or {}),
             "created": now,
             "updated": now,
             "ended_wall": None,
             "active": True,
             "saved": False,
             "clearable": False,
+            "recovered": False,         # 是否是上个进程留下的历史会话
+            "t0": 0.0,                  # 历史会话的时间轴原点（对外 rebase 用）
             "block_points": self.block_points,
             "limit_bytes": self.limit_bytes,
             "signals": list(signals),
@@ -399,6 +483,7 @@ class RecordCache:
             return
         self._sessions[meta["id"]] = meta
         self._current_id = meta["id"]
+        self._view_id = None            # 实时会话开始写 → 回到实时视图
         self._active_signals = list(signals)
         self._active_key = key
         self._pending_signals = list(signals)
@@ -426,6 +511,8 @@ class RecordCache:
             # 不该发生，保底
             sess["clearable"] = True
             self._write_meta_locked(sess)
+        # 会话结束后按“保留最近 N 个”淘汰；saved 会话只受容量上限约束
+        self._enforce_keep_locked()
 
     def _write_meta_locked(self, sess: Dict[str, Any]) -> None:
         sess["updated"] = time.time()
@@ -650,17 +737,23 @@ class RecordCache:
             meta["count"] = sum(int(b.get("count") or 0) for b in valid)
             meta["start"] = valid[0]["start"] if valid else None
             meta["end"] = valid[-1]["end"] if valid else None
-            # 上次进程异常退出：active 会话按“未保存 → clearable”处理
+            # 上次进程异常退出：active 会话按“已结束”处理（不再删除，作为历史保留）
             if meta.get("active"):
                 meta["active"] = False
                 meta["ended_wall"] = meta.get("ended_wall") or now
                 if not meta.get("saved"):
                     meta["clearable"] = True
-            # 启动时优先清理 clearable（旧历史打开尚未实现）
-            if meta.get("clearable") and not meta.get("saved"):
-                shutil.rmtree(path, ignore_errors=True)
-                continue
-            if not valid and not meta.get("saved"):
+            # 历史会话：跨进程恢复后按会话自己的起点重定基（时间轴从 0 开始）
+            meta["recovered"] = True
+            meta.setdefault("uid", meta["id"])
+            meta.setdefault("machine", "")
+            meta.setdefault("config", {})
+            try:
+                meta["t0"] = float(meta.get("t0") or (valid[0]["start"] if valid else 0.0))
+            except (TypeError, ValueError):
+                meta["t0"] = 0.0
+            if not valid and not meta.get("saved") and not meta.get("config"):
+                # 既没数据也没有配置快照的空壳才删
                 shutil.rmtree(path, ignore_errors=True)
                 continue
             self._sessions[meta["id"]] = meta
@@ -670,54 +763,200 @@ class RecordCache:
             except Exception:
                 pass
         self._current_id = None
+        self._enforce_keep_locked()
         self._enforce_limit_locked()
+        # 启动时不自动进入某个历史会话的“视图”，避免实时页面被旧会话的时间轴拽走；
+        # 需要回看时显式 open_session(uid)（前端会挑最近一个会话打开）。
+
+    def _finished_sessions(self) -> List[Dict[str, Any]]:
+        return [s for s in self._sessions.values() if not s.get("active")]
+
+    def _newest_session_id(self) -> Optional[str]:
+        cand = [s for s in self._finished_sessions() if s.get("blocks")]
+        if not cand:
+            return None
+        return max(cand, key=lambda s: float(s.get("created") or 0)).get("id")
+
+    def _enforce_keep_locked(self) -> None:
+        """只保留最近 ``keep_sessions`` 个未固定会话；saved 会话不受条数限制。"""
+        if self.keep_sessions <= 0:
+            return
+        unsaved = [s for s in self._finished_sessions() if not s.get("saved")]
+        if len(unsaved) <= self.keep_sessions:
+            return
+        unsaved.sort(key=lambda s: float(s.get("created") or 0))
+        for sess in unsaved[:len(unsaved) - self.keep_sessions]:
+            if sess.get("id") in (self._current_id,):
+                continue
+            self.logger("历史会话超过 %d 个，淘汰最旧未固定会话 %s"
+                        % (self.keep_sessions, sess.get("id")))
+            if self._view_id == sess.get("id"):
+                self._view_id = None
+            self._delete_session_locked(sess["id"])
 
     # ------------------------------------------------------------ 查询/API
-    def info(self) -> Dict[str, Any]:
+    def _view_meta(self, session: Optional[str] = None) -> Dict[str, Any]:
+        """默认永远是“当前会话”；历史会话必须显式点名（session=uid）。
+
+        说明：这里刻意不读 ``_view_id``。会话视图是**每个页面各自的**状态，如果服务端
+        用一个全局 view 做默认值，A 页面（或某个脚本）打开历史会话会让 B 页面的
+        ``/api/record-cache`` 突然指向别的会话，B 页面的时间轴/缓存窗口就会被清掉
+        （表现：历史波形一闪而过、整体视图突然退回实时）。
+        """
+        sid = str(session or "")
+        if sid:
+            sess = self._session_by_id(sid)
+            if sess is None:
+                sess = next((x for x in self._sessions.values()
+                             if str(x.get("uid") or "") == sid), None)
+            return sess or {}
+        return self._session_by_id(self._current_id or "") or {}
+
+    @staticmethod
+    def _rebase_base(sess: Dict[str, Any]) -> float:
+        if not sess or not sess.get("recovered"):
+            return 0.0
+        try:
+            return float(sess.get("t0") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    @staticmethod
+    def _session_summary(sess: Dict[str, Any]) -> Dict[str, Any]:
+        base = RecordCache._rebase_base(sess)
+        start = sess.get("start")
+        end = sess.get("end")
+        return {
+            "uid": str(sess.get("uid") or sess.get("id") or ""),
+            "id": str(sess.get("id") or ""),
+            "created": sess.get("created"),
+            "ended": sess.get("ended_wall"),
+            "active": bool(sess.get("active")),
+            "saved": bool(sess.get("saved")),
+            "recovered": bool(sess.get("recovered")),
+            "machine": str(sess.get("machine") or ""),
+            "count": int(sess.get("count") or 0),
+            "bytes": int(sess.get("bytes") or 0),
+            "blocks": len(sess.get("blocks") or []),
+            "start": (float(start) - base) if start is not None else None,
+            "end": (float(end) - base) if end is not None else None,
+            "t0": base,
+            "signals": list(sess.get("signals") or []),
+            # 列表只给摘要：完整 config 快照在 open_session / window 响应里返回，
+            # 避免 24 个会话 × 整份行配置每 10 秒轮询一次
+            "config_rows": len(((sess.get("config") or {}).get("rows")
+                                or (sess.get("config") or {}).get("signals") or [])),
+        }
+
+    def info(self, session: Optional[str] = None) -> Dict[str, Any]:
         with self._lock:
-            sess = self._session_by_id(self._current_id)
+            sess = self._view_meta(session)
+            live = self._session_by_id(self._current_id)
+            base = self._rebase_base(sess)
+            start = sess.get("start")
+            end = sess.get("end")
             out = {
                 "ok": True,
                 "enabled": bool(self.enabled),
                 "session": sess.get("id") if sess else None,
+                "uid": str(sess.get("uid") or sess.get("id") or "") if sess else None,
+                "view": None,   # 兼容字段：会话视图由页面自己维护，服务端不再有全局 view
+                "live_session": self._current_id,
                 "active": bool(sess.get("active")) if sess else False,
                 "saved": bool(sess.get("saved")) if sess else False,
                 "clearable": bool(sess.get("clearable")) if sess else False,
+                "recovered": bool(sess.get("recovered")) if sess else False,
+                "machine": str(sess.get("machine") or "") if sess else "",
                 "count": int(sess.get("count") or 0) if sess else 0,
-                "start": sess.get("start") if sess else None,
-                "end": sess.get("end") if sess else None,
+                "start": (float(start) - base) if start is not None else None,
+                "end": (float(end) - base) if end is not None else None,
+                "t0": base,
                 "signals": list(sess.get("signals") or []) if sess else [],
                 "blocks": len(sess.get("blocks") or []) if sess else 0,
                 "session_bytes": int(sess.get("bytes") or 0) if sess else 0,
                 "total_bytes": int(self._total_bytes),
                 "limit_bytes": int(self.limit_bytes),
                 "block_points": int(self.block_points),
+                "keep_sessions": int(self.keep_sessions),
                 "created": sess.get("created") if sess else None,
                 "error": self.error,
                 "dropped": int(self._dropped),
                 "sessions": len(self._sessions),
+                "live_count": int(live.get("count") or 0) if live else 0,
             }
             return out
 
-    def _overview_meta(self) -> Dict[str, Any]:
-        sess = self._session_by_id(self._current_id)
-        return sess or {}
+    def sessions(self) -> Dict[str, Any]:
+        """历史会话列表（新的在前）：uid + 当时机型 + 固定信号列 + 配置快照。"""
+        with self._lock:
+            items = [self._session_summary(s) for s in self._sessions.values()]
+            items.sort(key=lambda x: float(x.get("created") or 0), reverse=True)
+            return {
+                "ok": True, "enabled": bool(self.enabled),
+                "view": None,   # 兼容字段：会话视图由页面自己维护，服务端不再有全局 view
+                "live": self._current_id,
+                "latest": self._newest_session_id(),
+                "sessions": items,
+                "total_bytes": int(self._total_bytes),
+                "limit_bytes": int(self.limit_bytes),
+                "keep_sessions": int(self.keep_sessions),
+                "error": self.error,
+            }
 
-    def overview(self, max_points: int = 2000) -> Dict[str, Any]:
+    def open_session(self, session: Optional[str]) -> Dict[str, Any]:
+        """只读地“打开”某个历史会话：返回它的元数据 + 当时配置快照。
+
+        不改任何全局状态——回看哪个会话由页面自己记住，并用 ``session=uid`` 显式
+        读取 overview/window。这样多页面/多设备同时开着也不会互相把对方踢回实时。
+        """
+        sid = str(session or "")
+        with self._lock:
+            if not sid:
+                return dict(self.info(), ok=True)
+            sess = self._session_by_id(sid) or next(
+                (x for x in self._sessions.values()
+                 if str(x.get("uid") or "") == sid), None)
+            if sess is None:
+                return {"ok": False, "error": "未知会话: %s" % sid}
+            out = dict(self.info(sess["id"]))
+            out["ok"] = True
+            out["session"] = sess.get("id")
+            out["uid"] = str(sess.get("uid") or sess.get("id") or "")
+            out["config"] = sess.get("config") or {}
+            return out
+
+    def save_session(self, session: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock:
+            sess = self._view_meta(session)
+            if not sess:
+                return {"ok": False, "error": "没有可保存的缓存会话"}
+            sess["saved"] = True
+            sess["saved_at"] = time.time()
+            sess["clearable"] = False
+            self._write_meta_locked(sess)
+            out = dict(self.info())
+            out["ok"] = True
+            self.logger("缓存会话已固定: %s" % sess.get("id"))
+            return out
+
+    def overview(self, max_points: int = 2000,
+                 session: Optional[str] = None) -> Dict[str, Any]:
         # 让刚采到的尾巴也能出现在当前会话 overview 里（最多等 1 s）
-        self.flush(timeout=1.0)
+        if not session:
+            self.flush(timeout=1.0)
         try:
             max_points = max(1, min(20000, int(max_points)))
         except (TypeError, ValueError):
             max_points = 2000
         with self._lock:
-            sess = self._overview_meta()
+            sess = self._view_meta(session)
             if not sess or not sess.get("blocks"):
                 out = self.info()
                 out.update({"ok": True, "empty": True, "max_points": max_points,
                             "buckets": []})
                 return out
             blocks = list(sess.get("blocks") or [])
+            base = self._rebase_base(sess)
             n = len(blocks)
             buckets_n = min(max_points, n)
             buckets: List[Dict[str, Any]] = []
@@ -742,15 +981,20 @@ class RecordCache:
                         if v is not None and (maxs[j] is None or v > maxs[j]):
                             maxs[j] = v
                 buckets.append({
-                    "start": part[0]["start"], "end": part[-1]["end"],
+                    "start": part[0]["start"] - base, "end": part[-1]["end"] - base,
                     "count": count, "min": mins, "max": maxs,
                 })
             return {
                 "ok": True, "empty": False,
                 "session": sess.get("id"),
+                "uid": str(sess.get("uid") or sess.get("id") or ""),
+                "machine": str(sess.get("machine") or ""),
                 "active": bool(sess.get("active")),
                 "saved": bool(sess.get("saved")),
-                "start": sess.get("start"), "end": sess.get("end"),
+                "recovered": bool(sess.get("recovered")),
+                "start": (float(sess["start"]) - base) if sess.get("start") is not None else None,
+                "end": (float(sess["end"]) - base) if sess.get("end") is not None else None,
+                "t0": base,
                 "count": int(sess.get("count") or 0),
                 "signals": list(sess.get("signals") or []),
                 "blocks": n, "max_points": max_points,
@@ -762,24 +1006,29 @@ class RecordCache:
             }
 
     def window(self, start: Optional[float] = None, end: Optional[float] = None,
-               max_points: int = 20000) -> Dict[str, Any]:
+               max_points: int = 20000,
+               session: Optional[str] = None) -> Dict[str, Any]:
         try:
             max_points = max(1, min(60000, int(max_points)))
         except (TypeError, ValueError):
             max_points = 20000
         with self._lock:
-            sess = self._overview_meta()
+            sess = self._view_meta(session)
             if not sess or not sess.get("blocks"):
                 return {"ok": True, "enabled": self.enabled, "empty": True,
                         "session": None, "signals": [], "samples": [],
                         "start": None, "end": None, "count": 0,
                         "returned": 0, "decimated": False}
+            base = self._rebase_base(sess)
             try:
                 start = float(start) if start is not None else float(sess.get("start") or 0)
                 end = float(end) if end is not None else float(sess.get("end") or 0)
             except (TypeError, ValueError):
                 start = float(sess.get("start") or 0)
                 end = float(sess.get("end") or 0)
+            # 调用方用的是 rebase 之后的时间轴；读块时换回原始时间
+            start += base
+            end += base
             if end < start:
                 start, end = end, start
             samples: List[List[Any]] = []
@@ -796,7 +1045,7 @@ class RecordCache:
                     continue
                 for row in rows:
                     if start <= row[0] <= end:
-                        samples.append(row)
+                        samples.append([row[0] - base, row[1]])
             total = len(samples)
             decimated = False
             stride = 1
@@ -823,29 +1072,23 @@ class RecordCache:
             return {
                 "ok": True, "enabled": self.enabled, "empty": False,
                 "session": sess.get("id"),
+                "uid": str(sess.get("uid") or sess.get("id") or ""),
+                "machine": str(sess.get("machine") or ""),
                 "active": bool(sess.get("active")),
                 "saved": bool(sess.get("saved")),
+                "recovered": bool(sess.get("recovered")),
                 "signals": list(sess.get("signals") or []),
+                "t0": base,
                 "samples": samples,
-                "start": start, "end": end,
+                "start": start - base, "end": end - base,
                 "count": total, "returned": len(samples),
                 "decimated": decimated, "stride": stride,
                 "session_bytes": int(sess.get("bytes") or 0),
                 "total_bytes": int(self._total_bytes),
                 "limit_bytes": int(self.limit_bytes),
+                "config": sess.get("config") or {},
                 "error": self.error,
             }
 
     def save_current(self) -> Dict[str, Any]:
-        with self._lock:
-            sess = self._session_by_id(self._current_id)
-            if not sess:
-                return {"ok": False, "error": "没有可保存的缓存会话"}
-            sess["saved"] = True
-            sess["saved_at"] = time.time()
-            sess["clearable"] = False
-            self._write_meta_locked(sess)
-            out = self.info()
-            out["ok"] = True
-            self.logger("缓存会话已保存（本地标记）: %s" % sess.get("id"))
-            return out
+        return self.save_session(None)

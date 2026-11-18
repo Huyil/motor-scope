@@ -1,11 +1,11 @@
 # MotorScope 多输入源支持计划（计划稿）
 
-> 状态：**P1/P2 MVP 已落地**；P3（每源 worker）/ P4（stream/触发窗口）待做。
+> 状态：**P1/P2 MVP + P3（每源 worker）已落地**；P4（stream/触发窗口）待做。
 > 关联会话：`session-f2f3b673-5278-4f1e-9bb8-11f55d751d7d`（示波器转发 / `ScopeFeed`）。
 > 目标：多个调试器 / 外部队列同时采样，各用各的 AXF 或寄存器表，在同一张波形页和
 > “已选择”页里显示。
 
-## 实现状态（2026-11-13）
+## 实现状态（2026-11-17）
 
 - ✅ `Signal` 增加 `source/key`；`SourceManager` / `AggregateSource`；workspace 迁移
 - ✅ `/api/sources` 增删改查/单源连接/断开；`/api/status`、`/api/config`、`/api/history`
@@ -14,7 +14,7 @@
   “已选择”/图例/数值表带源标签、每源连接/断开/移除
 - ✅ 多个 TCL attach 源（feed.py 多端口）与仿真源可共存；实测两源同页
 - ✅ 修复 config 回显循环（`configKeyOf` 与 `monitorKey` 形状不一致会导致无限 POST/SSE）
-- ⏳ P3：每源独立 worker、异速率隔离、history 追加列
+- ✅ P3：每源独立 worker、异速率隔离、history 追加列
 - ⏳ P4：stream values/frames、触发窗口 FrameBuffer/pane
 
 ---
@@ -360,7 +360,7 @@ TriggerWindow {
 - `SourceInstance`
 - `SourceManager`
 - `AggregateSource(Source)`
-- `SourceWorker`（P3，可选）
+- `SourceWorker`（P3，已实现）
 - `load/save_workspace()`、`migrate_workspace()`
 
 `scope_server.py` 只做 App 接线和 HTTP 适配。

@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 
@@ -38,12 +39,75 @@ class MultiSourceTest(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_migrates_one_source(self) -> None:
+        # 机型 config 可能被用户清空（或本来就没有已选通道）；迁移用例不能依赖
+        # 仓库里 profiles/<id>/ 的运行期文件，改用空 profiles 根让它回退到默认信号。
+        self.app.profiles_root = os.path.join(self.tmp, "profiles")
+        os.makedirs(self.app.profiles_root, exist_ok=True)
+        self.app.manager._migrate_legacy()
+        self.app.manager._apply_signals(
+            self.app.manager._flat_signals(),
+            self.app.manager._fusion_rate(), persist=False)
+        self.app.manager._sync_app_primary()
         self.assertEqual(len(self.app.manager.sources), 1)
         inst = self.app.manager.primary()
         self.assertIsNotNone(inst)
         self.assertTrue(inst.signals)
         self.assertTrue(all(s.key.startswith(inst.id + "::") for s in inst.signals))
         self.assertEqual(self.app.sampler.signals[0].source, inst.id)
+
+    def test_source_worker_does_not_block_fusion_read(self) -> None:
+        inst = scope_server.SourceInstance("slow", "慢源", "sim", "", 10.0)
+        sig = scope_server.Signal({
+            "id": "a", "name": "a", "addr": 0x20000000, "size": 4,
+            "source": "slow", "key": "slow::a",
+        })
+        inst.signals = [sig]
+        inst.connected = True
+
+        class SlowBackend:
+            closed = False
+
+            def read(self, signals):
+                time.sleep(0.15)
+                return [7 for _ in signals]
+
+        inst.backend = SlowBackend()
+        self.app.manager.sources["slow"] = inst
+        inst.worker = scope_server.SourceWorker(self.app.manager, inst)
+        inst.worker.start()
+        try:
+            t0 = time.monotonic()
+            out = self.app.manager.aggregate.read([sig])
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.05)   # 融合层不能被慢源的 150ms read 卡住
+            self.assertIsNone(out[0])
+            time.sleep(0.25)
+            self.assertEqual(self.app.manager.aggregate.read([sig])[0], 7)
+        finally:
+            inst.worker.stop()
+            inst.worker.join(timeout=1.0)
+            inst.worker = None
+            inst.connected = False
+            inst.backend = None
+            self.app.manager.sources.pop("slow", None)
+
+    def test_connect_error_stays_on_that_source(self) -> None:
+        inst = self.app.manager.primary()
+        self.assertIsNotNone(inst)
+
+        def boom(*_a, **_k):
+            raise RuntimeError("找不到可用的 OpenOCD")
+
+        self.app.manager._connect_openocd = boom
+        with self.assertRaises(RuntimeError) as cm:
+            self.app.manager.connect_source(inst.id, {})
+        self.assertIn("找不到可用的 OpenOCD", str(cm.exception))
+        self.assertFalse(inst.connected)
+        self.assertIsNone(inst.backend)
+        self.assertIn("找不到可用的 OpenOCD", inst.error)
+        self.assertEqual(self.app.last_connect_error, inst.error)
+        # 错误必须随 /api/sources 的源状态返回，前端才能画在对应调试器卡片上
+        self.assertIn("找不到可用的 OpenOCD", inst.status()["error"])
 
     def test_two_sources_config_and_status(self) -> None:
         res = self.app.manager.add_source({

@@ -1072,6 +1072,29 @@ def parse_multipart(body: bytes, content_type: str) -> Dict[str, Tuple[str, byte
     return out
 
 
+def _signal_slot_key(signal: "Signal") -> Tuple[Any, ...]:
+    return (signal.key, signal.addr, signal.size, signal.shift,
+            signal.width, signal.is_float)
+
+
+def _remap_history_rows(rows, old_signals: Sequence["Signal"],
+                        new_signals: Sequence["Signal"]) -> List[List[Any]]:
+    """通道集合变化时保留历史：按信号身份重排/补 None，而不是整段清空。"""
+    if not rows:
+        return []
+    index = {}
+    for i, sig in enumerate(old_signals):
+        index[_signal_slot_key(sig)] = i
+    slots = [index.get(_signal_slot_key(sig)) for sig in new_signals]
+    out: List[List[Any]] = []
+    for row in rows:
+        vals = row[1] if isinstance(row, (list, tuple)) and len(row) > 1 else []
+        out.append([row[0], [
+            vals[j] if j is not None and j < len(vals) else None for j in slots
+        ]])
+    return out
+
+
 class Sampler(threading.Thread):
     def __init__(self, hub: Hub, cache=None):
         super().__init__(name="motor-scope-sampler", daemon=True)
@@ -1118,8 +1141,16 @@ class Sampler(threading.Thread):
         with self._cond:
             changed = key != self._sig_key
             if changed:
-                # 通道构成变了, 旧样本的列对不上, 丢掉
-                self.history.clear()
+                # 通道集合变了：按 signal.key/地址/宽度重排历史，保留仍然存在的
+                # 通道；新通道补 None。直接 clear 会让页面打开时历史波形闪一下
+                # 就消失（配置切换触发清空）。
+                if signals and self.history:
+                    remapped = _remap_history_rows(
+                        list(self.history), list(self.signals), list(signals))
+                    self.history.clear()
+                    self.history.extend(remapped)
+                elif not signals:
+                    self.history.clear()
                 self._sig_key = key
             self.signals = list(signals)
             self.rate = max(1.0, min(500.0, float(rate or 100)))
@@ -1446,6 +1477,7 @@ class SourceInstance:
         self.duty = 0.0
         self.next_due = 0.0
         self.last_values: Dict[str, Any] = {}
+        self.worker: Optional["SourceWorker"] = None
         self._rate_t0 = time.monotonic()
         self._rate_n = 0
         self.lock = threading.RLock()
@@ -1489,6 +1521,89 @@ class SourceInstance:
             "color": self.color,
             "connection": dict(self.connection),
         }
+
+
+class SourceWorker(threading.Thread):
+    """每个输入源一个独立读线程。
+
+    单个调试器内部仍然是“按自己的 rate 串行读”，但不同源之间互不等待：
+    慢源/挂起的源只会让自己的 last_values 变旧，融合层不会跟着卡住。
+    """
+
+    def __init__(self, manager: "SourceManager", inst: SourceInstance) -> None:
+        super().__init__(name="motor-scope-src-%s" % inst.id, daemon=True)
+        self.manager = manager
+        self.inst = inst
+        self._stop_evt = threading.Event()
+        self._wake = threading.Event()
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        self._wake.set()
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def _wait(self, seconds: float) -> None:
+        self._wake.wait(max(0.0, seconds))
+        self._wake.clear()
+
+    def run(self) -> None:
+        inst = self.inst
+        app = self.manager.app
+        next_due = 0.0
+        while not self._stop_evt.is_set():
+            if not inst.connected or inst.backend is None:
+                self._wait(0.2)
+                continue
+            signals = list(inst.signals)
+            if not signals:
+                self._wait(0.2)
+                continue
+            now = time.monotonic()
+            if now < next_due:
+                self._wait(min(next_due - now, 0.2))
+                continue
+            t0 = time.monotonic()
+            backend = inst.backend
+            try:
+                values = backend.read(list(signals))
+                if len(values) != len(signals):
+                    raise RuntimeError("source %s read returned %d/%d" % (
+                        inst.id, len(values), len(signals)))
+                with inst.lock:
+                    if backend is not inst.backend or not inst.connected:
+                        continue
+                    inst.error = ""
+                    for sig, val in zip(signals, values):
+                        inst.last_values[sig.key] = val
+                    inst._rate_n += 1
+                    inst.last_t = (t0 - app.sampler.epoch) * 1000.0
+                    if inst.started_at_ms is None:
+                        inst.started_at_ms = inst.last_t
+                    if t0 - inst._rate_t0 >= 1.0:
+                        inst.rate_actual = inst._rate_n / (t0 - inst._rate_t0)
+                        inst._rate_t0 = t0
+                        inst._rate_n = 0
+            except Exception as exc:
+                # 断开/切换源时在途 read 拿到的是 socket 已关闭或后端已被替换；
+                # 这是收尾，不是故障，不写 inst.error。
+                with inst.lock:
+                    if (backend is not inst.backend or not inst.connected
+                            or getattr(backend, "closed", False)):
+                        continue
+                    inst.error = str(exc)
+                next_due = time.monotonic() + 0.4
+                continue
+            elapsed = time.monotonic() - t0
+            period = 1.0 / max(0.1, inst.rate)
+            with inst.lock:
+                inst.busy_ms = (elapsed * 1000.0 if not inst.busy_ms
+                                else inst.busy_ms * 0.8 + elapsed * 1000.0 * 0.2)
+                inst.duty = (inst.busy_ms / (period * 1000.0)) if period > 0 else 0.0
+            next_due = t0 + period
+            if next_due <= time.monotonic():
+                next_due = time.monotonic()
 
 
 class AggregateSource(Source):
@@ -1559,6 +1674,14 @@ class AggregateSource(Source):
                 for sig in sigs:
                     out[sig.key] = None
                 continue
+            if getattr(inst, "worker", None) is not None:
+                # P3：每源独立 worker 已经按自己的 rate 在后台读；融合层只做
+                # 非阻塞快照，慢源/挂起源不会再拖住别的源。
+                with inst.lock:
+                    for sig in sigs:
+                        out[sig.key] = inst.last_values.get(sig.key)
+                continue
+            # 兼容没有 worker 的调用（旧测试/单源直连）：保持原来的同步读
             vals = self._read_one(inst, sigs)
             for sig, val in zip(sigs, vals):
                 out[sig.key] = val
@@ -1601,6 +1724,7 @@ class SourceManager:
                 self._migrate_legacy()
             if not self.primary_id or self.primary_id not in self.sources:
                 self.primary_id = next(iter(self.sources), "")
+            self._restore_active_machine()
             self._sync_app_primary()
             self._apply_signals(self._flat_signals(), self._fusion_rate(),
                                 persist=False)
@@ -1613,6 +1737,46 @@ class SourceManager:
             if not self.sources:
                 self._migrate_legacy()
             self._loaded = True
+
+    def _restore_active_machine(self) -> None:
+        """重启后回到“上次明确选择的机型”，而不是永远停在 workspace 里的第一个源。
+
+        机型切换（``/api/profiles/switch``）只写 ``profiles/index.json``；workspace 的
+        ``primary`` 只是最后点过的源。两者不一致时以机型为准：优先把绑定该机型的源
+        当成当前源（UI 的“当前源 + 机型”一起恢复）；没有源绑定时，把这个机型装到
+        当前源上，避免出现“机型卡是 A、符号表是 B”。
+        """
+        app = self.app
+        try:
+            pid = str(profiles.get_active(app.profiles_root) or "")
+        except Exception:
+            return
+        if not pid:
+            return
+        primary = self.primary()
+        if primary is not None and str((primary.profile or {}).get("id")
+                                       or primary.profile_id or "") == pid:
+            return
+        try:
+            meta = profiles.read_profile(pid, app.profiles_root)
+        except Exception:
+            meta = None
+        if meta is None:
+            return
+        same = next((inst for inst in self.sources.values()
+                     if str(inst.profile_id or "") == pid), None)
+        if same is not None:
+            before = self.primary_id
+            self.primary_id = same.id
+            if before != same.id:
+                app.add_log("恢复上次机型: %s（当前源 %s）" % (pid, same.id))
+            return
+        inst = primary
+        if inst is None:
+            return
+        app.add_log("恢复上次机型: %s（应用到当前源 %s）" % (pid, inst.id))
+        self._assign_profile(inst, pid, meta)
+        self._sync_app_primary()
 
     def _migrate_legacy(self) -> None:
         app = self.app
@@ -1814,6 +1978,10 @@ class SourceManager:
                             for s in self.sources.values())
         if any_connected:
             self.app.sampler.set_source(self.aggregate)
+        for inst in self.sources.values():
+            worker = getattr(inst, "worker", None)
+            if worker is not None:
+                worker.wake()
         if persist:
             self._save_workspace()
             self._save_legacy_primary()
@@ -1867,6 +2035,16 @@ class SourceManager:
         if axf:
             self.app.axf = axf
         self.app.header = profiles.host_path(str(src.get("header") or ""))
+        # 当前机型跟当前源走：同时写回 index.json，重启后据此恢复机型/当前源
+        pid = str((inst.profile or {}).get("id") or inst.profile_id or "")
+        if pid:
+            self._remember_machine()
+            rc = getattr(self.app, "record_cache", None)
+            if rc is not None:
+                try:
+                    rc.set_machine(pid)
+                except Exception:
+                    pass
 
     def apply_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         raw = payload.get("signals")
@@ -1897,8 +2075,14 @@ class SourceManager:
                 sid = key_raw.split("::", 1)[0]
             if not sid:
                 sid = self.primary_id or next(iter(self.sources), "")
+            # 旧存档把单源写成 default::x；多源工作区里源叫 speed/n32g003/...
+            # 没有 default 源时按主源解析（与前端 resolveSourceId 一致）。
+            if sid == "default" and "default" not in self.sources:
+                sid = self.primary_id or next(iter(self.sources), "")
             if sid not in self.sources:
                 raise RuntimeError("未知输入源: %s" % sid)
+            if sid != "default" and key_raw.startswith("default::"):
+                key_raw = sid + key_raw[len("default"):]
             if not local_id and "::" in key_raw:
                 local_id = key_raw.split("::", 1)[1]
             if not local_id:
@@ -1919,6 +2103,10 @@ class SourceManager:
             flat.append(sig)
         for sid, sigs in grouped.items():
             self.sources[sid].signals = sigs
+        for inst in self.sources.values():
+            worker = getattr(inst, "worker", None)
+            if worker is not None:
+                worker.wake()
         fusion = payload.get("fusion_rate") or payload.get("rate") or self._fusion_rate()
         fusion = max(1.0, min(300.0, float(fusion)))
         sig_key = (
@@ -1937,6 +2125,16 @@ class SourceManager:
             }
         self._last_apply_sig = sig_key
         self._apply_signals(flat, fusion, persist=True)
+        rc = getattr(self.app, "record_cache", None)
+        if rc is not None:
+            # 兜底：会话还没有 profile 快照时，至少存一份“当时的通道清单+速率”，
+            # 以后打开历史会话时能按这套固定波形还原列
+            try:
+                rc.set_config(
+                    {"signals": [s.to_dict() for s in flat], "rate": self.fusion_rate},
+                    str((self.app.profile or {}).get("id") or ""), only_if_empty=True)
+            except Exception:
+                pass
         return {
             "ok": True,
             "signals": [s.to_dict() for s in flat],
@@ -2004,6 +2202,9 @@ class SourceManager:
             inst.label = str(payload.get("label") or inst.label)
         if payload.get("rate") is not None:
             inst.rate = max(0.1, min(300.0, float(payload["rate"])))
+            worker = getattr(inst, "worker", None)
+            if worker is not None:
+                worker.wake()
         if isinstance(payload.get("connection"), dict):
             inst.connection.update(payload["connection"])
         if payload.get("color"):
@@ -2026,6 +2227,29 @@ class SourceManager:
         self.app.add_log("移除输入源: %s（%s）" % (inst.label, sid))
         return {"ok": True, "sources": [s.status() for s in self.sources.values()]}
 
+    def _assign_profile(self, inst: SourceInstance, profile_id: str,
+                        meta: Optional[Dict[str, Any]] = None) -> None:
+        """把一个机型装到某个源上（不动连接状态、不落盘）。"""
+        pid = str(profile_id or "")
+        if meta is None:
+            meta = profiles.read_profile(pid, self.app.profiles_root)
+        if meta is None:
+            raise RuntimeError("未知机型: %s" % (pid or "?"))
+        inst.profile_id = pid
+        inst.profile = dict(meta)
+        inst.arch = "riscv" if str(meta.get("arch") or "").lower() == "riscv" else "cw32"
+        inst.mcu = str(meta.get("mcu") or "")
+        try:
+            cat = profiles.load_catalog(pid, self.app.profiles_root)
+            if cat is None:
+                cat = profiles.build_catalog(meta, self.app.profiles_root)
+                profiles.save_catalog(pid, cat, self.app.profiles_root)
+            inst.catalog = cat or {}
+        except Exception as exc:
+            inst.catalog = {}
+            inst.error = "加载符号表失败: %s" % exc
+        inst.signals = self._default_signals(inst)
+
     def switch_profile(self, source_id: str, profile_id: str) -> Dict[str, Any]:
         inst = self.sources.get(str(source_id or ""))
         if inst is None:
@@ -2034,32 +2258,71 @@ class SourceManager:
         if meta is None:
             raise RuntimeError("未知机型: %s" % (profile_id or "?"))
         self.disconnect_source(inst.id, quiet=True)
-        inst.profile_id = str(profile_id)
-        inst.profile = dict(meta)
-        inst.arch = "riscv" if str(meta.get("arch") or "").lower() == "riscv" else "cw32"
-        inst.mcu = str(meta.get("mcu") or "")
-        try:
-            cat = profiles.load_catalog(inst.profile_id, self.app.profiles_root)
-            if cat is None:
-                cat = profiles.build_catalog(meta, self.app.profiles_root)
-                profiles.save_catalog(inst.profile_id, cat, self.app.profiles_root)
-            inst.catalog = cat or {}
-        except Exception as exc:
-            inst.catalog = {}
-            inst.error = "加载符号表失败: %s" % exc
-        inst.signals = self._default_signals(inst)
+        self._assign_profile(inst, str(profile_id), meta)
         if inst.id == self.primary_id:
             self._sync_app_primary()
         self._apply_signals(self._flat_signals(), self._fusion_rate(), persist=True)
         return {"ok": True, "source": inst.status(),
                 "sources": [s.status() for s in self.sources.values()]}
 
+    def set_primary(self, source_id: str) -> Dict[str, Any]:
+        """把某个源设为“当前源”：机型卡/符号表/配置落盘都以它为当前机型。"""
+        sid = str(source_id or "")
+        inst = self.sources.get(sid)
+        if inst is None:
+            raise RuntimeError("未知输入源: %s" % sid)
+        if self.primary_id != sid:
+            self.primary_id = sid
+            self._sync_app_primary()
+            self._save_workspace()
+            self.app.add_log("切换当前源: %s（%s）" % (inst.label, sid))
+        self._remember_machine()
+        return {"ok": True, "primary": self.primary_id,
+                "profiles": self.app.profiles_payload(),
+                "sources": [s.status() for s in self.sources.values()]}
+
+    def _remember_machine(self) -> None:
+        """把当前机型写进 profiles/index.json（重启后按它恢复机型/当前源）。"""
+        inst = self.primary()
+        pid = str((inst.profile or {}).get("id") or inst.profile_id or "") if inst else ""
+        if not pid:
+            return
+        try:
+            if str(profiles.get_active(self.app.profiles_root) or "") != pid:
+                profiles.set_active(pid, self.app.profiles_root)
+        except Exception:
+            pass
+
     # ---- 连接 ----
+    def _start_worker(self, inst: SourceInstance) -> None:
+        self._stop_worker(inst)
+        if not inst.connected or inst.backend is None:
+            return
+        worker = SourceWorker(self, inst)
+        inst.worker = worker
+        worker.start()
+
+    def _stop_worker(self, inst: SourceInstance) -> None:
+        worker = getattr(inst, "worker", None)
+        if worker is None:
+            return
+        worker.stop()
+        worker.join(timeout=1.0)
+        # 读卡死时 join 会超时：先保留 worker 引用，让 AggregateSource 继续走
+        # 非阻塞快照；等后端关闭后 worker 自己退出，下次连接再清掉。
+        if not worker.is_alive():
+            inst.worker = None
+
     def _disconnect_instance(self, inst: SourceInstance) -> None:
+        # 先停读线程，再关后端，避免 worker 在 close 期间读旧 socket
+        self._stop_worker(inst)
         src, inst.backend = inst.backend, None
         inst.connected = False
         inst.error = ""
         inst.next_due = 0.0
+        inst.rate_actual = 0.0
+        inst.busy_ms = 0.0
+        inst.duty = 0.0
         if src is not None:
             try:
                 src.close()
@@ -2099,40 +2362,53 @@ class SourceManager:
                         continue
                     used = str((other.connection or {}).get("serial") or "").strip()
                     if used and used.lower() == serial.lower():
-                        raise RuntimeError(
+                        msg = (
                             "调试器 %s 已被输入源「%s」占用；同一颗探针不能同时开两个 "
                             "OpenOCD。请给该源换一个 serial，或先断开「%s」。"
                             % (serial, other.label, other.label))
+                        inst.error = msg
+                        self.app.last_connect_error = msg
+                        raise RuntimeError(msg)
         self._disconnect_instance(inst)
         inst.error = ""
         self.app.last_connect_error = ""
-        if mode == "sim":
-            src: Source = SimSource()
-            inst.chip = None
-        elif mode == "attach":
-            conn = dict(inst.connection)
-            conn.update(payload)
-            host = str(conn.get("host") or "127.0.0.1")
-            port = int(conn.get("port") or 6666)
-            client = ocd.TclClient(host, port, timeout=4.0)
-            try:
-                client.connect()
-                client.install_reader()
+        try:
+            if mode == "sim":
+                src: Source = SimSource()
+                inst.chip = None
+            elif mode == "attach":
+                conn = dict(inst.connection)
+                conn.update(payload)
+                host = str(conn.get("host") or "127.0.0.1")
+                port = int(conn.get("port") or 6666)
+                client = ocd.TclClient(host, port, timeout=4.0)
                 try:
-                    cpuid = client.read_words(0xE000ED00, 1)[0]
+                    client.connect()
+                    client.install_reader()
+                    try:
+                        cpuid = client.read_words(0xE000ED00, 1)[0]
+                    except Exception:
+                        cpuid = None
                 except Exception:
-                    cpuid = None
-            except Exception as exc:
-                client.close()
-                inst.error = str(exc)
-                self.app.last_connect_error = str(exc)
-                raise
-            src = AttachedSource(client, host, port)
-            src.cpuid = cpuid  # type: ignore[attr-defined]
-            inst.chip = self._probe_source_chip(inst, src)
-        else:
-            src = self._connect_openocd(inst, payload)
-            inst.chip = self._probe_source_chip(inst, src)
+                    client.close()
+                    raise
+                src = AttachedSource(client, host, port)
+                src.cpuid = cpuid  # type: ignore[attr-defined]
+                inst.chip = self._probe_source_chip(inst, src)
+            else:
+                src = self._connect_openocd(inst, payload)
+                inst.chip = self._probe_source_chip(inst, src)
+        except Exception as exc:
+            # 连接失败也要落到“对应的调试器/源”上：/api/sources、/api/status
+            # 的 sources[].error 会带回源卡片，不再只有一条全局 toast。
+            inst.connected = False
+            inst.backend = None
+            inst.error = str(exc) or "连接失败"
+            inst.next_due = 0.0
+            self.app.last_connect_error = inst.error
+            self.app.add_log("连接输入源失败: %s（%s）: %s"
+                             % (inst.label, inst.id, inst.error))
+            raise
         inst.backend = src
         inst.connected = True
         inst.kind = mode
@@ -2143,6 +2419,7 @@ class SourceManager:
         self.app.sampler.set_signals(self._flat_signals(), self._fusion_rate())
         if not self.app.sampler.recorder.active:
             self.app._begin_recording()
+        self._start_worker(inst)
         self.app.add_log("已连接输入源: %s（%s %s）" % (
             inst.label, inst.id, "仿真" if mode == "sim" else mode))
         self._save_workspace()
@@ -2445,9 +2722,14 @@ class App:
             block_points = int(getattr(args, "record_cache_block_points", 2000) or 2000)
         except (TypeError, ValueError):
             block_points = 2000
+        try:
+            keep_sessions = int(getattr(args, "record_cache_keep", 24) or 24)
+        except (TypeError, ValueError):
+            keep_sessions = 24
         self.record_cache = RecordCache(
             cache_dir, limit_bytes=max(1, limit_mb) * 1024 * 1024,
-            block_points=block_points, enabled=cache_enabled, logger=self.add_log)
+            block_points=block_points, enabled=cache_enabled, logger=self.add_log,
+            keep_sessions=keep_sessions)
         self.sampler.cache = self.record_cache
         self._init_profile(args)
         self._auto_thread: Optional[threading.Thread] = None
@@ -2670,6 +2952,137 @@ class App:
             "was_connected": was_connected,
         }
 
+    def _filter_machine_config(self, cfg: Dict[str, Any], pid: str) -> Dict[str, Any]:
+        """从机型 config 中剔除不属于该机型的源通道，并迁移旧 default:: 前缀。
+
+        config.json 是“机型工程”，而屏幕是“多源工作区”。两者混用时，N32G003
+        当前源旁边挂着 SPEED 源，自动保存会把 speed::motor.rpm 一并写进
+        profiles/N32G003/config.json，下次切机型就会凭空多出一路 [SPEED] rpm。
+        这里按 source -> profile 归属过滤；default / 无 source 的旧存档放行。
+
+        旧单源存档用 ``default::lcd.page`` 这种 key（当时没有多源 id）。现在
+        工作区里的源叫 speed / n32g003 / ...，不迁移就会在“已选择”里多出一组
+        “源已移除 · [default] lcd.page”，和图例里的 [SPEED] lcd.page 重复。
+        能唯一确定“绑定该机型的源”时，把 default 前缀改写成该源 id。
+        """
+        manager = getattr(self, "manager", None)
+        sources = dict(getattr(manager, "sources", {}) or {}) if manager is not None else {}
+        if not sources:
+            return cfg
+        rows = cfg.get("rows") if isinstance(cfg.get("rows"), list) else cfg.get("signals")
+        if not isinstance(rows, list):
+            return cfg
+
+        def profile_of(inst: Any) -> str:
+            return str(getattr(inst, "profile_id", "")
+                       or (getattr(inst, "profile", {}) or {}).get("id") or "")
+
+        def source_of(row: Any) -> str:
+            if not isinstance(row, dict):
+                return ""
+            sid = str(row.get("source") or "")
+            if sid:
+                return sid
+            key = str(row.get("key") or row.get("id") or "")
+            return key.split("::", 1)[0] if "::" in key else ""
+
+        # 只有不存在真的叫 default 的源时，才把 legacy default 映射到绑定机型的源。
+        default_sid = ""
+        if "default" not in sources:
+            default_sid = next((sid for sid, inst in sources.items()
+                                if profile_of(inst) == pid), "")
+            if not default_sid and pid in sources:
+                default_sid = pid
+
+        def remap_value(value: Any) -> Any:
+            text = str(value or "")
+            if default_sid and text.startswith("default::"):
+                return default_sid + text[len("default"):]
+            return value
+
+        def normalize_row(row: Any) -> Tuple[Any, bool]:
+            if not isinstance(row, dict) or not default_sid:
+                return row, False
+            if source_of(row) not in ("", "default"):
+                return row, False
+            out = None
+            for field in ("key", "id"):
+                old = row.get(field)
+                new = remap_value(old)
+                if new != old:
+                    if out is None:
+                        out = dict(row)
+                    out[field] = new
+            if str(row.get("source") or "") == "default":
+                if out is None:
+                    out = dict(row)
+                out["source"] = default_sid
+            elif not row.get("source"):
+                has_new_prefix = any(
+                    str(val or "").startswith(default_sid + "::")
+                    for val in ((out or row).get("key"), (out or row).get("id")))
+                if has_new_prefix:
+                    if out is None:
+                        out = dict(row)
+                    out["source"] = default_sid
+            return (out, True) if out is not None else (row, False)
+
+        normalized_rows = []
+        migrated = 0
+        for row in rows:
+            new_row, changed = normalize_row(row)
+            normalized_rows.append(new_row)
+            if changed:
+                migrated += 1
+
+        def belongs(row: Any) -> bool:
+            sid = source_of(row)
+            if not sid or sid == "default":
+                return True
+            inst = sources.get(sid)
+            if inst is None:
+                return False
+            prof = profile_of(inst)
+            return (prof == pid) if prof else (sid == pid)
+
+        kept = [row for row in normalized_rows if belongs(row)]
+        dropped = len(normalized_rows) - len(kept)
+        if not dropped and not migrated:
+            return cfg
+        out = dict(cfg)
+        out["rows" if isinstance(cfg.get("rows"), list) else "signals"] = kept
+        if isinstance(cfg.get("virtuals"), list):
+            def remap_virtual(v: Any) -> Any:
+                if not isinstance(v, dict) or not default_sid:
+                    return v
+                ids = v.get("sourceIds")
+                if not isinstance(ids, list):
+                    return v
+                new_ids = [remap_value(x) for x in ids]
+                if new_ids == ids:
+                    return v
+                vv = dict(v)
+                vv["sourceIds"] = new_ids
+                return vv
+
+            gone = {
+                str(row.get("key") or row.get("id") or "")
+                for row in normalized_rows if isinstance(row, dict)
+            } - {
+                str(row.get("key") or row.get("id") or "")
+                for row in kept if isinstance(row, dict)
+            }
+            out["virtuals"] = [
+                v for v in (remap_virtual(x) for x in cfg["virtuals"])
+                if not isinstance(v, dict)
+                or not (set(map(str, v.get("sourceIds") or [])) & gone)
+            ]
+        log = getattr(self, "add_log", None)
+        if callable(log):
+            log("机型配置归一化: %s 丢弃跨源 %d 行 / 迁移 default 前缀 %d 行"
+                % (pid, dropped, migrated))
+        return out
+
     def save_profile_config(self, payload: Dict[str, Any],
                             manual: bool = False) -> Dict[str, Any]:
         meta = self.profile or {}
@@ -2679,7 +3092,15 @@ class App:
         cfg = payload.get("config")
         if not isinstance(cfg, dict):
             cfg = {k: v for k, v in payload.items() if k not in ("config",)}
+        cfg = App._filter_machine_config(self, cfg, pid)
         saved = profiles.save_config(pid, cfg, self.profiles_root)
+        # 把这套配置绑到当前录制会话：历史会话靠它还原“当时录的固定波形”
+        rc = getattr(self, "record_cache", None)
+        if rc is not None:
+            try:
+                rc.set_config(cfg, pid)
+            except Exception as exc:
+                self.add_log("缓存绑定配置失败: %s" % exc)
         if manual:
             self.add_log("已保存工程配置: %s（%s）" % (pid, saved.get("saved_at")))
         return {"ok": True, "profile": pid, "saved_at": saved.get("saved_at"),
@@ -4955,14 +5376,19 @@ class Handler(BaseHTTPRequestHandler):
                     "latest": samples[-1][0] if samples else None,
                 })
             if path == "/api/record-cache":
-                return self._json(self.app.record_cache.info())
+                qs = parse_qs(urlparse(self.path).query)
+                sid = (qs.get("session") or [""])[0]
+                return self._json(self.app.record_cache.info(sid or None))
+            if path == "/api/record-cache/sessions":
+                return self._json(self.app.record_cache.sessions())
             if path == "/api/record-cache/overview":
                 qs = parse_qs(urlparse(self.path).query)
                 try:
                     max_points = int((qs.get("max_points") or ["2000"])[0])
                 except (TypeError, ValueError):
                     max_points = 2000
-                return self._json(self.app.record_cache.overview(max_points))
+                return self._json(self.app.record_cache.overview(
+                    max_points, (qs.get("session") or [""])[0] or None))
             if path == "/api/record-cache/window":
                 qs = parse_qs(urlparse(self.path).query)
                 def _num(name):
@@ -4975,7 +5401,8 @@ class Handler(BaseHTTPRequestHandler):
                 except (TypeError, ValueError):
                     max_points = 20000
                 return self._json(self.app.record_cache.window(
-                    _num("start"), _num("end"), max_points))
+                    _num("start"), _num("end"), max_points,
+                    (qs.get("session") or [""])[0] or None))
             if path == "/api/log":
                 return self._json({"log": self.app.log_tail(200)})
             if path == "/api/record.csv":
@@ -5032,6 +5459,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._import_source()
             if path == "/api/sources":
                 return self._json(self.app.manager.add_source(payload))
+            if path == "/api/sources/active":
+                # 设“当前源”：机型/符号表/配置落盘都跟着它，重启后按它恢复
+                return self._json(self.app.manager.set_primary(
+                    payload.get("id") or payload.get("source") or ""))
             if path.startswith("/api/sources/"):
                 parts = path.strip("/").split("/")
                 if len(parts) >= 3:
@@ -5039,6 +5470,8 @@ class Handler(BaseHTTPRequestHandler):
                     action = parts[3] if len(parts) >= 4 else ""
                     if not action:
                         return self._json(self.app.manager.update_source(sid, payload))
+                    if action == "active":
+                        return self._json(self.app.manager.set_primary(sid))
                     if action == "connect":
                         return self._json(self.app.manager.connect_source(sid, payload))
                     if action == "disconnect":
@@ -5137,7 +5570,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/record":
                 return self._json(self.app.record(payload))
             if path == "/api/record-cache/save":
-                res = self.app.record_cache.save_current()
+                res = self.app.record_cache.save_session(payload.get("session") or None)
+                return self._json(res, 200 if res.get("ok") else 400)
+            if path == "/api/record-cache/open":
+                # 打开某个历史会话（uid）回看；session 为空 = 回到实时会话
+                res = self.app.record_cache.open_session(payload.get("session") or None)
                 return self._json(res, 200 if res.get("ok") else 400)
             if path in ("/api/catalog/axf", "/api/catalog/source/update"):
                 # 按本机路径更新 AXF/SVD/头文件并立即重建符号表（不复制文件）
@@ -5318,6 +5755,8 @@ def parse_args(argv: Optional[Sequence[str]] = None):
                     help="缓存总容量上限 MB（默认 4096；超限循环覆盖）")
     ap.add_argument("--record-cache-block-points", type=int, default=2000,
                     help="单个数据块最大点数（默认 2000）")
+    ap.add_argument("--record-cache-keep", type=int, default=24,
+                    help="保留最近多少个历史录制会话（默认 24；已固定的会话不计数）")
     ap.add_argument("--no-record-cache", action="store_true", help="关闭服务端录制缓存")
     ap.add_argument("--verbose", action="store_true", help="打印 OpenOCD / HTTP 日志")
     return ap.parse_args(argv)

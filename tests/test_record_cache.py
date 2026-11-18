@@ -106,6 +106,18 @@ class RecordCacheTest(unittest.TestCase):
         self.assertEqual(win["samples"][0][1][0], 10)
         self.assertEqual(win["samples"][-1][0], 1200.0)
 
+    def test_signal_meta_keeps_source_key(self):
+        from record_cache import _sig_key, _signal_meta
+        a1 = _signal_meta({"id": "a", "key": "m1::a", "unit": ""})
+        a2 = _signal_meta({"id": "a", "key": "m2::a", "unit": ""})
+        self.assertEqual(a1["key"], "m1::a")
+        self.assertNotEqual(_sig_key([a1]), _sig_key([a2]),
+                            "多源同名信号是不同列，不能复用同一会话列")
+        # 老会话没存 key：退回局部 id，仍能和自己对齐
+        old = _signal_meta({"id": "a"})
+        self.assertNotIn("key", old)
+        self.assertEqual(_sig_key([old]), _sig_key([old]))
+
     def test_window_decimation(self):
         self.cache.configure(SIGS_1)
         self._append(300, channels=1)
@@ -133,21 +145,44 @@ class RecordCacheTest(unittest.TestCase):
         self.assertTrue(old["clearable"])
         self.assertFalse(old["active"])
 
-    def test_unsaved_finish_clearable_and_startup_cleanup(self):
-        self.cache.configure(SIGS_2)
+    def test_unsaved_session_survives_restart_as_history(self):
+        self.cache.configure(SIGS_2, machine="N32G003",
+                             config={"rows": [{"id": "a"}], "rate": 100})
         self._append(60)
         self.cache.finish()
         info = self.cache.info()
         self.assertFalse(info["active"])
         self.assertTrue(info["clearable"])
         self.assertFalse(info["saved"])
+        sid = info["session"]
         self.cache.close()
-        # 重开：clearable 会话启动时清理
+        # 重开：未固定的会话不再被清掉，而是作为历史会话保留（显式打开后回看）
         self.cache = RecordCache(self.tmp, block_points=50, enabled=True)
         info = self.cache.info()
-        self.assertIsNone(info["session"])
-        self.assertEqual(info["total_bytes"], 0)
-        self.assertEqual(_session_dirs(self.tmp), [])
+        self.assertIsNone(info["session"])       # 启动不抢实时视图
+        self.assertGreater(info["total_bytes"], 0)
+        self.assertEqual(len(_session_dirs(self.tmp)), 1)
+        meta = _meta(self.tmp, _session_dirs(self.tmp)[0])
+        self.assertEqual(meta["machine"], "N32G003")
+        self.assertEqual(meta["config"]["rate"], 100)
+        opened = self.cache.open_session(sid)
+        self.assertTrue(opened["ok"])
+        self.assertEqual(opened["session"], sid)
+        self.assertTrue(opened["recovered"])
+        self.assertEqual(opened["uid"], sid)
+        self.assertEqual(opened["config"]["rate"], 100)
+        # open 是只读的：不改服务端默认视图（多页面互不干扰）
+        self.assertIsNone(self.cache.info()["session"])
+        # 历史会话的 uid 稳定，重启后仍能取到数据（时间轴从 0 重定基）
+        win = self.cache.window(start=0, end=10 ** 9, max_points=1000, session=sid)
+        self.assertEqual(win["uid"], sid)
+        self.assertTrue(win["samples"])
+        self.assertEqual(win["t0"], meta["t0"])
+        self.assertEqual(win["samples"][0][0], 0.0)
+        sessions = self.cache.sessions()
+        self.assertEqual(len(sessions["sessions"]), 1)
+        self.assertEqual(sessions["sessions"][0]["uid"], sid)
+        self.assertEqual(sessions["sessions"][0]["config_rows"], 1)
 
     def test_saved_survives_restart(self):
         self.cache.configure(SIGS_2)
@@ -162,13 +197,62 @@ class RecordCacheTest(unittest.TestCase):
         self.cache.close()
         self.cache = RecordCache(self.tmp, block_points=50, enabled=True)
         info = self.cache.info()
-        # 旧历史列表尚未实现：current 仍为空，但 saved 会话保留并计入容量
+        # saved 会话保留并计入容量；显式打开后可以看到
         self.assertIsNone(info["session"])
         self.assertEqual(info["sessions"], 1)
+        listing = self.cache.sessions()
+        self.assertEqual(len(listing["sessions"]), 1)
+        self.assertTrue(listing["sessions"][0]["saved"])
+        self.assertEqual(listing["latest"], listing["sessions"][0]["uid"])
+        opened = self.cache.open_session(listing["latest"])
+        self.assertTrue(opened["ok"])
+        self.assertTrue(opened["saved"])
         self.assertGreater(info["total_bytes"], 0)
         paths = _session_dirs(self.tmp)
         self.assertEqual(len(paths), 1)
         self.assertTrue(_meta(self.tmp, paths[0])["saved"])
+
+    def test_open_session_and_back_to_live(self):
+        self.cache.configure(SIGS_1)
+        self._append(40, t0=1000.0, channels=1)
+        self.cache.finish()
+        first = self.cache.info()["session"]
+        self.cache.configure(SIGS_1)
+        self._append(40, t0=2000.0, channels=1)
+        live = self.cache.info()["session"]
+        self.assertNotEqual(first, live)
+        res = self.cache.open_session(first)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["uid"], first)
+        # 打开历史会话不影响默认（实时）视图，也不影响别的页面
+        self.assertEqual(self.cache.info()["session"], live)
+        self.assertEqual(self.cache.info()["live_session"], live)
+        win = self.cache.window(start=0, end=10 ** 9, session=first)
+        self.assertEqual(win["uid"], first)
+        # 不传 session：永远读实时会话
+        res = self.cache.open_session("")
+        self.assertEqual(self.cache.info()["session"], live)
+        # 未知 uid 报错而不是静默切换；显式查不到会话时也不偷换成当前会话
+        self.assertFalse(self.cache.open_session("session-nope")["ok"])
+        missing = self.cache.window(start=0, end=10 ** 9, session="session-nope")
+        self.assertTrue(missing["empty"])
+        self.assertEqual(missing["samples"], [])
+        self.assertIsNone(self.cache.info("session-nope")["session"])
+
+    def test_keep_sessions_retention(self):
+        cache = RecordCache(self.tmp, block_points=20, keep_sessions=2)
+        try:
+            for i in range(4):
+                cache.configure(SIGS_1)
+                for k in range(30):
+                    cache.append(1000.0 * (i + 1) + k * 10.0, [k])
+                self.assertTrue(cache.flush(2.0))
+                cache.finish()
+            cache.wait_idle(2.0)
+            listing = cache.sessions()["sessions"]
+            self.assertEqual(len(listing), 2, "只保留最近 2 个未固定会话")
+        finally:
+            cache.close()
 
     def test_limit_evicts_clearable_then_saved(self):
         self.cache.configure(SIGS_1)

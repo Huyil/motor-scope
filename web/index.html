@@ -7,8 +7,12 @@
 <link rel="stylesheet" href="/style.css">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1220'/%3E%3Cpath d='M3 18h6l2-8 4 14 3-10 2 4h9' fill='none' stroke='%2322d3ee' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 </head>
-<body>
+<body class="booting">
 <div id="app">
+  <div id="bootMask" class="boot-mask" role="status" aria-live="polite">
+    <div class="boot-box"><span class="boot-spinner"></span><b>正在同步输入源与配置…</b>
+      <small>读取 profiles/ 与 runtime/workspace.json，完成后一次性渲染</small></div>
+  </div>
   <header id="topbar">
     <div class="brand">
       <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
@@ -84,7 +88,7 @@
         <button class="tab active" data-tab="vars">变量</button>
         <button class="tab" data-tab="periph">外设</button>
         <button class="tab" data-tab="custom">自定义</button>
-        <button class="tab" data-tab="waves">已选择</button>
+        <button class="tab" data-tab="waves">已选择<span id="selCount" class="tab-badge">0</span></button>
       </div>
 
       <div class="view-row">
@@ -94,6 +98,7 @@
         </div>
         <span class="view-note" id="viewNote">对象 · 结构体 · 数组</span>
         <button id="btnCollapseAll" class="mini view-collapse" type="button" title="收起所有分组、外设和展开的位域">全部收起</button>
+        <div id="selToolbar" class="sel-toolbar hidden"></div>
       </div>
 
       <div id="catalogBody" class="catalog-body"></div>
@@ -107,14 +112,14 @@
         <div id="heroMetrics" class="hero-metrics">
         <div class="metric ctl-card" id="cardSource" data-go="source" role="button" tabindex="0" title="选择并连接信号源">
           <span class="ctl-head"><span class="ctl-kicker">当前源</span><span class="ctl-go">›</span></span>
-          <strong class="ctl-val" id="cardSourceVal">未连接</strong>
+          <strong class="ctl-val" id="cardSourceVal">—</strong>
           <small class="ctl-sub" id="cardSourceSub">OpenOCD / TCL / 仿真</small>
         </div>
 
         <div class="metric ctl-card" id="cardProject" data-go="project" role="button" tabindex="0" title="切换 / 新建机型">
           <span class="ctl-head"><span class="ctl-kicker">机型配置</span><span class="ctl-go">›</span></span>
-          <strong class="ctl-val" id="cardProjectVal">默认</strong>
-          <small class="ctl-sub" id="cardProjectSub">自动保存到浏览器</small>
+          <strong class="ctl-val" id="cardProjectVal">—</strong>
+          <small class="ctl-sub" id="cardProjectSub">正在读取机型…</small>
         </div>
 
         <div class="metric ctl-card" id="cardSample" data-go="sample" role="button" tabindex="0" title="采样与录制">
@@ -469,6 +474,7 @@
             </div>
           </div>
           <div id="tlCache" class="tl-cache hidden" title="服务端分块压缩缓存（仅本地，不上传）">
+            <select id="tlSessionSel" class="tl-session" title="历史录制会话：每个会话有自己的 uid、机型和固定通道"></select>
             <span id="tlCacheSize">缓存 --</span>
             <span id="tlCacheLimit" class="tl-cache-limit"></span>
             <span id="tlCacheState" class="tl-cache-state"> · --</span>
@@ -521,7 +527,7 @@
         <div class="stat"><span class="k">速率</span><b id="statRate">-- Hz</b></div>
         <div class="stat"><span class="k">延迟</span><b id="statLatency">--</b></div>
         <div class="stat"><span class="k">录制</span><b id="statRecord">关</b></div>
-        <div class="stat grow"><span class="k">状态</span><b id="statMsg" class="muted">等待连接</b></div>
+        <div class="stat grow"><span class="k">状态</span><b id="statMsg" class="muted">正在同步…</b></div>
         <button id="btnLog" class="link">OpenOCD 日志</button>
       </footer>
     </main>
@@ -571,6 +577,7 @@
 
 <div id="toasts" class="toasts"></div>
 
+<script>setTimeout(function(){var m=document.getElementById("bootMask");if(m){document.body.classList.remove("booting");m.remove();}},10000);</script>
 <script src="/render-core.js"></script>
 <script src="/render-glm.js"></script>
 <script src="/render-ds.js"></script>

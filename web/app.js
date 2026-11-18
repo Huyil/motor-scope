@@ -130,6 +130,11 @@
     cacheRange: null,        // 上述样本对应的请求窗口 {start,end}
     cacheToken: 0,
     cacheWindowTimer: 0,
+    // 历史录制会话：每个会话有独立 uid + 当时固定的通道/配置/机型
+    viewSession: '',
+    sessions: [],
+    sessionsBusy: false,
+    sessionsTimer: 0,
     cacheError: '',
     // API 侧表/波/写开关（服务端 POST /api/signal-flags 下发；本地可覆盖）
     signalFlags: {},
@@ -158,6 +163,8 @@
     // 机型工程：后端 profiles/ 下的四套「符号 + 芯片 + 连接 + 配置」
     profiles: { active: '', items: [], loaded: false, error: '' },
     profileConfigRestored: false,  // 当前 UI 的通道是否来自该机型 config.json
+    bootReady: false,              // 首轮 restore/render 完成前禁止回写机型 config
+    adoptedProfileKey: '',         // 从服务器共享集采纳时的快照；未编辑前不回写机型配置
     profileSavedAt: 0,
     switching: false,
     // 寄存器信息（与寄存器模板分开导入）：key -> {static, full, states, values, ...}
@@ -200,6 +207,9 @@
       tab: 'vars',
       view: 'list',
       search: '',
+      // “已选择”页：按源汇总（默认）或沿用波形分组；selSource='' 表示全部源
+      selView: 'source',
+      selSource: '',
       openGroups: new Set(['motor', 'adc', 'sys', '__custom']),
       openNodes: new Set(['g:motor', 'g:adc', 'g:sys']),
       openPeriph: new Set(['ADC', 'ATIM', 'GPIOA']),
@@ -336,6 +346,8 @@
     D.tableHead = $('#tableHead');
     D.btnTableToggle = $('#btnTableToggle');
     D.viewNote = $('#viewNote');
+    D.viewSeg = $('#viewSeg');
+    D.selToolbar = $('#selToolbar');
     D.topbar = $('#topbar');
     D.actions = $('#topActions');
     D.chart = $('#chart');
@@ -362,6 +374,7 @@
     D.tlCacheLimit = $('#tlCacheLimit');
     D.tlCacheState = $('#tlCacheState');
     D.tlCacheSave = $('#tlCacheSave');
+    D.tlSessionSel = $('#tlSessionSel');
     D.empty = $('#emptyHint');
     D.statSamples = $('#statSamples');
     D.statRate = $('#statRate');
@@ -497,6 +510,73 @@
     return String(sid || activeSourceId()) + '::' + String(localId || '');
   }
 
+  // 机型 config.json 只应保存“绑定该机型的源”的通道。多源工作区（如 N32G003
+  // 当前源 + SPEED/CH906A 源）里所有行都在同一张屏幕上，但把 SPEED 的
+  // motor.rpm 一并写进 N32G003 的 config 后，下次切到 N32G003 就会“自动出现
+  // [SPEED] rpm”。这里按 source -> profile 归属过滤，default/无源旧存档放行。
+  function rowSourceId(row) {
+    if (!row) return '';
+    if (row.source) return String(row.source);
+    const key = String(row.key || row.id || '');
+    return key.includes('::') ? key.split('::')[0] : '';
+  }
+
+  function machineOwnsSource(sourceId, machine) {
+    const pid = String(machine || '');
+    const sid = String(sourceId || '');
+    if (!pid || !sid || sid === 'default') return true;   // 旧单源存档
+    const src = sourceInfo(sid);
+    if (!src) return false;                                // 源已移除，行也过期
+    const prof = String(src.profile || '');
+    return prof ? prof === pid : String(src.id) === pid;
+  }
+
+  // 旧单源存档用 "default::" 作为前缀（当时没有多源 id）。现在工作区里的源叫
+  // speed / n32g003 / ...，如果不迁移，这些行会在“已选择”里变成
+  // “[default] lcd.page · 源已移除”，和图例里的 [SPEED] lcd.page 重复。
+  // 这里把 default 解析成“绑定当前机型（或历史快照机型）的源”。
+  function resolveSourceId(sourceId, machineHint) {
+    const sid = String(sourceId || '');
+    if (sid && sid !== 'default') return sid;
+    if (sid === 'default' && sourceInfo('default')) return 'default';
+    const machine = String(machineHint || S.profiles.active || '');
+    let bound = machine
+      ? (S.sources || []).find((s) => String(s.profile || '') === machine
+        || String(s.id) === machine)
+      : null;
+    if (!bound) bound = (S.sources || []).find((s) => s.id === S.primarySource);
+    return String((bound && bound.id) || S.primarySource
+      || (S.sources && S.sources[0] && S.sources[0].id) || 'default');
+  }
+
+  function filterSnapshotForMachine(snapshot, machine) {
+    if (!snapshot || typeof snapshot !== 'object') return snapshot;
+    const pid = String(machine || snapshot.machine || S.profiles.active || '');
+    // 源列表尚未加载时不过滤，避免把整份配置误清空
+    if (!pid || !(S.sources || []).length) return snapshot;
+    const rows = Array.isArray(snapshot.rows) ? snapshot.rows
+      : (Array.isArray(snapshot.signals) ? snapshot.signals : null);
+    if (!rows) return snapshot;
+    const kept = [];
+    const dropped = new Set();
+    for (const row of rows) {
+      if (machineOwnsSource(rowSourceId(row), pid)) kept.push(row);
+      else dropped.add(String(row.key || row.id || row.name || ''));
+    }
+    if (!dropped.size) return snapshot;
+    console.info('[profiles] 过滤跨源通道', pid, Array.from(dropped));
+    const out = Object.assign({}, snapshot);
+    if (Array.isArray(snapshot.rows)) out.rows = kept;
+    if (Array.isArray(snapshot.signals)) out.signals = kept;
+    if (Array.isArray(snapshot.virtuals)) {
+      out.virtuals = snapshot.virtuals.filter((v) => {
+        const ids = (v.sourceIds || []).map(String);
+        return !ids.length || ids.some((id) => !dropped.has(id));
+      });
+    }
+    return out;
+  }
+
   async function loadSources() {
     try {
       const res = await fetchJSON('/api/sources');
@@ -538,6 +618,26 @@
     const id = String(sid || '');
     if (!id || !sourceInfo(id)) return;
     S.activeSource = id;
+    // 当前源要持久化：机型卡/符号表跟着它走，重启后也回到这个源（否则会退回第一个源）
+    if (S.primarySource !== id) {
+      S.primarySource = id;
+      post('/api/sources/active', { id }, { timeout: 8000 }).then((r) => {
+        if (!r || !r.ok) return;
+        S.primarySource = String(r.primary || id);
+        if (r.profiles && Array.isArray(r.profiles.items)) {
+          const prev = S.profiles.active;
+          S.profiles.items = r.profiles.items;
+          S.profiles.active = r.profiles.active || prev;
+          if (S.profiles.active !== prev) {
+            // 机型跟着当前源变了：先把屏幕上的通道当作“刚采纳”，未编辑前不回写成
+            // 新机型的 config.json（否则会把上一个机型的通道写进去）。
+            S.adoptedProfileKey = JSON.stringify({ m: monitorKey(), w: waveLayoutPayload() });
+            renderMachines();
+            updateProjectUI();
+          }
+        }
+      }).catch(() => {});
+    }
     if (!S.catalogs.has(id)) await loadCatalog(id);
     else { S.catalog = S.catalogs.get(id); buildIndex(); }
     renderSourceHeros();
@@ -1151,8 +1251,10 @@
       if (!d.localId) localId = parts[1] || localId;
     } else {
       source = source || activeSourceId();
-      id = source + '::' + (localId || id);
     }
+    // 旧存档的 default:: 前缀迁移到实际源 id；否则会多出一组 [default] 行
+    source = resolveSourceId(source);
+    id = source + '::' + (localId || id);
     return {
       kind: 'channel',
       id,
@@ -1430,6 +1532,10 @@
     const next = [];
     for (const r of S.rows.values()) if (need.has(r.id)) next.push(r);
     S.signals = next;
+    // 先全部清成 -1 再按新列序赋值：被移出采样集的行如果保留旧 ci，
+    // refreshLiveValues() 会拿它去读 vals[旧列号]，把别的通道的值显示到
+    // 未选中的行上（表现为点一个“表”，旁边多行跟着出现同一个数）。
+    for (const r of S.rows.values()) r.ci = -1;
     next.forEach((r, i) => { r.ci = i; });
     for (const v of S.virtuals) {
       v._src = v.sourceIds
@@ -2555,9 +2661,85 @@
     await loadCatalog();
   }
 
+
+  // CH906A 写入面板：嵌入到 MotorScope 页面，不再需要单独切 6768 标签页。
+  // 面板本身仍由 ch906a scope 提供（默认 6768）；可用
+  // window.CH906A_PANEL_URL 覆盖（例如把面板端口改成 6769）。
+  function setupCh906aPanel() {
+    if (document.getElementById('ch906a-fab')) return;
+    const localHost = ['127.0.0.1', 'localhost', '::1'].includes(location.hostname)
+      ? '127.0.0.1' : location.hostname;
+    const panelUrl = window.CH906A_PANEL_URL || `http://${localHost}:6768/`;
+    const css = document.createElement('style');
+    css.textContent = `
+      #ch906a-fab{position:fixed;right:18px;bottom:18px;z-index:9997;display:flex;align-items:center;gap:8px;
+        padding:12px 16px;border-radius:999px;border:1px solid rgba(56,189,248,.55);
+        background:rgba(9,18,32,.92);color:#dbe7ff;font:600 13px/1 system-ui,"Microsoft YaHei",sans-serif;
+        cursor:pointer;box-shadow:0 10px 30px rgba(0,0,0,.35);backdrop-filter:blur(8px);transition:.15s}
+      #ch906a-fab b{color:#38bdf8;font-weight:700}
+      #ch906a-fab:hover{border-color:#38bdf8;transform:translateY(-1px)}
+      #ch906a-overlay{position:fixed;inset:0;z-index:9998;display:none;align-items:center;justify-content:center;
+        background:rgba(2,8,18,.62);backdrop-filter:blur(4px)}
+      #ch906a-overlay.open{display:flex}
+      #ch906a-dialog{width:min(760px,94vw);height:min(820px,90vh);display:flex;flex-direction:column;
+        border:1px solid #233148;border-radius:16px;overflow:hidden;background:#0b1220;
+        box-shadow:0 28px 80px rgba(0,0,0,.55)}
+      #ch906a-bar{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 14px;
+        background:#0d1727;border-bottom:1px solid #233148;color:#dbe7ff;
+        font:600 13px/1 system-ui,"Microsoft YaHei",sans-serif}
+      #ch906a-bar a{color:#38bdf8;text-decoration:none;font-weight:500;margin-right:10px}
+      #ch906a-close{padding:6px 12px;border-radius:8px;border:1px solid #2c3e5c;background:#17233a;
+        color:#dbe7ff;cursor:pointer}
+      #ch906a-frame{flex:1;width:100%;border:0;background:#0b1220}
+      #ch906a-hint{padding:6px 14px 9px;color:#7f96ba;background:#0b1220;
+        font:11px/1.4 system-ui,"Microsoft YaHei",sans-serif}
+      @media (max-width:640px){#ch906a-dialog{width:100vw;height:100dvh;border-radius:0}}
+    `;
+    document.head.appendChild(css);
+
+    const fab = document.createElement('button');
+    fab.id = 'ch906a-fab';
+    fab.type = 'button';
+    fab.title = '双输入一致 + 允许写入开关';
+    fab.innerHTML = '<span>CH906A</span><b>写入</b>';
+
+    const overlay = document.createElement('div');
+    overlay.id = 'ch906a-overlay';
+    overlay.innerHTML = `
+      <div id="ch906a-dialog" role="dialog" aria-modal="true" aria-label="CH906A 写入">
+        <div id="ch906a-bar">
+          <span>CH906A 写入 · 双输入 + 允许开关</span>
+          <div><a href="${panelUrl}" target="_blank" rel="noopener">单独打开</a>
+          <button id="ch906a-close" type="button">关闭</button></div>
+        </div>
+        <iframe id="ch906a-frame" title="CH906A 写入" src="about:blank"></iframe>
+        <div id="ch906a-hint">需要 ch906a scope 在运行（TCL 6767 / 面板 6768）。连不上时先启动桥，再重新打开。</div>
+      </div>`;
+    document.body.append(fab, overlay);
+
+    const frame = overlay.querySelector('#ch906a-frame');
+    const open = () => {
+      frame.src = panelUrl + (panelUrl.includes('?') ? '&' : '?') + 't=' + Date.now();
+      overlay.classList.add('open');
+    };
+    const close = () => {
+      overlay.classList.remove('open');
+      frame.src = 'about:blank';
+    };
+    fab.addEventListener('click', open);
+    overlay.querySelector('#ch906a-close').addEventListener('click', close);
+    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) close(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && overlay.classList.contains('open')) close();
+    });
+  }
+
   async function boot() {
+    const bootT0 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    try {
     cacheDom();
     bindUI();
+    setupCh906aPanel();
     await loadProfiles();
     await loadSources();
     await ensureBootMachine();
@@ -2585,6 +2767,7 @@
     ensureWaveGroups();
     syncTablePanel();
     syncSections();
+    S.bootReady = true;
     saveLocal();
     updateProjectUI();
     renderCards();
@@ -2598,18 +2781,38 @@
     setTimeout(() => maybeApplyShare(), 4000); // SSE 未及时 hello 时的分享兜底
     setTimeout(() => saveLocal(), 1500);   // 启动后把当前机型的配置自动保存一份
     setTimeout(loadHistory, 900);
+    // 重启后服务端还留着上一次录制：空闲时自动把那段波形+当时的配置载入回看
+    setTimeout(() => { maybeRestoreLastSession(); }, 1600);
     requestAnimationFrame(drawLoop);
     setInterval(tick, 1000);
     setTimeout(() => { if (!S.ui.overlayDismissed) updateOverlay(); }, 400);
+    } catch (e) {
+      console.error('启动失败', e);
+      try { toast('启动失败: ' + brief(e.message), 'err'); } catch {}
+    } finally {
+      finishBoot(bootT0);
+    }
+  }
+
+  function finishBoot(startedAt) {
+    const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - (startedAt || 0);
+    // 少于 300ms 时也让遮罩完整出现一次，避免“闪一下又消失”的频闪感
+    const wait = Math.max(0, 300 - elapsed);
+    setTimeout(() => {
+      const mask = document.getElementById('bootMask');
+      document.body.classList.remove('booting');
+      if (!mask) return;
+      mask.classList.add('out');
+      setTimeout(() => mask.remove(), 240);
+    }, wait);
   }
 
   async function loadStatus() {
     try {
       const st = await fetchJSON('/api/status');
       applyStatus(st);
-      if (st.config && Array.isArray(st.config.signals) && st.config.signals.length) {
-        adoptSignals(st.config.signals, st.config.rate);
-      }
+      // 通道由 restoreConfig()/SSE hello 统一按“服务器优先、缓存兜底”恢复；
+      // 这里不再提前 adopt 一次，避免同一套行被建两遍造成启动闪烁。
     } catch (e) {
       toast('服务未响应: ' + e.message, 'err');
     }
@@ -2618,6 +2821,7 @@
   function restoreConfig(snapshot) {
     let restored = false;
     S.profileConfigRestored = false;
+    S.adoptedProfileKey = '';
     const bootLoad = snapshot === undefined;
     // 安全: 解锁状态绝不跨工程/刷新保留，任何在途写入也一并取消
     disarmWrite('');
@@ -2634,16 +2838,21 @@
         ? readCfgRaw()
         : (snapshot ? JSON.stringify(snapshot) : '');
       if (raw) {
-        const c = JSON.parse(raw);
+        let c = JSON.parse(raw);
+        // 只对“从工程/机型存档恢复”过滤；历史回看传入的 snapshot 要原样显示，
+        // 即使它录到了别的源的通道。
+        if (bootLoad) c = filterSnapshotForMachine(c, S.profiles.active);
         const rows = c.rows || c.signals || [];
         if (Array.isArray(rows) && rows.length) {
           S.rows.clear();
           S.virtuals = [];
+          const machineHint = String(c.machine || S.profiles.active || '');
           for (const item of rows) {
             const rawId = String(item.key || item.id || item.name || '');
-            const src = String(item.source || (rawId.includes('::') ? rawId.split('::')[0] : activeSourceId()));
+            let src = String(item.source || (rawId.includes('::') ? rawId.split('::')[0] : activeSourceId()));
+            src = resolveSourceId(src, machineHint);
             const localId = String(item.localId ||
-              (rawId.includes('::') ? rawId.split('::')[1] : rawId));
+              (rawId.includes('::') ? rawId.split('::').slice(1).join('::') : rawId));
             const key = srcKey(localId, src);
             let entry = S.index.get(key) || S.index.get(rawId) || S.index.get(item.id);
             if (!entry && localId && item.addr !== undefined) {
@@ -2669,8 +2878,14 @@
           }
           for (const v of c.virtuals || []) {
             const sourceIds = (v.sourceIds || []).map((id) => {
-              if (S.rows.has(id)) return id;
-              return srcKey(id, activeSourceId());
+              const raw = String(id || '');
+              if (S.rows.has(raw)) return raw;
+              if (raw.includes('::')) {
+                const parts = raw.split('::');
+                return srcKey(parts.slice(1).join('::'),
+                  resolveSourceId(parts[0], machineHint));
+              }
+              return srcKey(raw, activeSourceId());
             }).filter((id) => S.rows.has(id));
             if (!sourceIds.length) continue;
             S.virtuals.push({
@@ -2814,9 +3029,11 @@
       const serverKey = configKeyOf(serverCfg.signals, serverCfg.rate);
       adoptSharedConfig(serverCfg.signals, serverCfg.rate, { pushLocal: false });
       if (localKey !== serverKey) {
-        toast('已采用服务器当前采样集（避免刷新覆盖后台记录）', 'ok');
+        // 启动阶段不弹 toast：遮罩后一次性呈现，少一条“闪一下”的提示
+        console.info('[boot] 采用服务器当前采样集');
       }
-    } else if (S.rows.size) {
+    } else if (S.rows.size && !S.viewSession) {
+      // 回看历史会话时不能把“当时的通道”推给服务端实时采样
       sendConfig(true);
     }
     // 恢复的 recordSel 可能和当前录制列不一致，重建勾选状态，避免“显示全选、导出单列”
@@ -3051,10 +3268,26 @@
       const cfg = r && r.config;
       const rows = cfg && (cfg.rows || cfg.signals);
       if (!Array.isArray(rows) || !rows.length) return;  // 服务器空: 保留本地
+      const clean = filterSnapshotForMachine(cfg, pid);
+      if (clean !== cfg) {
+        const left = clean.rows || clean.signals || [];
+        if (!left.length) {
+          // 服务器配置里只有别的源的通道：把本地工程也清掉，否则下次启动
+          // 又会从 localStorage 把同一批跨源行带回来。
+          const p0 = readProjects();
+          let n0 = findProjectByMachine(pid, p0);
+          if (!n0) n0 = p0.items[pid] ? pid : uniqueProjectName(pid);
+          p0.items[n0] = { name: n0, machine: pid, rows: [], savedAt: new Date().toISOString() };
+          p0.active = n0;
+          writeProjects(p0);
+          writeCfgRaw(JSON.stringify(p0.items[n0]));
+          return;
+        }
+      }
       const p = readProjects();
       let name = findProjectByMachine(pid, p);
       if (!name) name = p.items[pid] ? pid : uniqueProjectName(pid);
-      p.items[name] = Object.assign({}, cfg, {
+      p.items[name] = Object.assign({}, clean, {
         name, machine: pid, savedAt: new Date().toISOString(),
       });
       p.active = name;
@@ -3158,6 +3391,9 @@
       if (!res.ok) throw new Error(res.error || '切换失败');
       S.profiles.items = res.profiles?.items || S.profiles.items;
       S.profiles.active = id;
+      // 先刷新源列表：下面按 source->profile 过滤 config 时，需要拿到切换后的
+      // 当前源 profile（否则会把本机型自己的行误判成跨源行）。
+      await loadSources();
       S.catalog = res.catalog || { variables: [], peripherals: [], defaults: [], stall: {}, meta: {} };
       S.chip = null;
       S.lastChipKey = '';
@@ -3192,6 +3428,9 @@
       } else if ((!cfg || !(cfg.rows || cfg.signals || []).length) && serverCfg) {
         cfg = serverCfg;
       }
+      // 旧 config.json 可能把别的源的通道也存进来（例如 N32G003 里的
+      // SPEED motor.rpm）。机型工程只保留绑定本机型的源，避免切机型时“自动添加”。
+      cfg = filterSnapshotForMachine(cfg, id);
       if (!name) name = uniqueProjectName(id);
       p.items[name] = Object.assign({}, cfg || {}, {
         name, machine: id, savedAt: new Date().toISOString(),
@@ -3224,6 +3463,9 @@
 
   function scheduleProfileSave() {
     if (!S.profiles.loaded || !S.profiles.active || S.switching) return;
+    if (!S.bootReady) return;
+    // 正在回看历史会话：屏幕上的行是“当时那次的通道”，绝不能自动覆盖当前机型配置
+    if (S.viewSession) return;
     if (profileSaveTimer) clearTimeout(profileSaveTimer);
     profileSaveTimer = setTimeout(() => {
       profileSaveTimer = 0;
@@ -3233,9 +3475,18 @@
 
   async function flushProfileSave(manual) {
     if (!S.profiles.loaded || !S.profiles.active) return;
+    // 启动首轮 restore 完成前 S.rows 还是空的；此时切机型/自动保存会把
+    // 空 rows 写进 profiles/<机型>/config.json（表现为配置被清空）。
+    if (!S.bootReady) return;
+    if (S.viewSession && !manual) return;   // 历史会话视图不回写机型配置
     if (profileSaveTimer) { clearTimeout(profileSaveTimer); profileSaveTimer = 0; }
     const machine = S.profiles.active;
-    const snap = currentSnapshot();
+    if (!manual && S.adoptedProfileKey) {
+      const nowKey = JSON.stringify({ m: monitorKey(), w: waveLayoutPayload() });
+      if (nowKey === S.adoptedProfileKey) return;   // 只是采纳了服务器配置，未编辑
+    }
+    // 只保存绑定当前机型的源；跨源行由各自源的 workspace / 机型配置负责
+    const snap = filterSnapshotForMachine(currentSnapshot(), machine);
     if (snap && snap.machine && snap.machine !== machine) {
       // 浏览器存档还是别的机型（常见于页面启动时源已在线、ensureBootMachine
       // 为避免断线没有切机型）；此时写盘会把别的机型通道覆盖到当前机型。
@@ -3364,7 +3615,12 @@
     saveLocal(); // 先把当前状态写回旧工程
     const p = readProjects();
     if (!p.items[name]) p.items[name] = currentSnapshot();
-    const target = p.items[name] || {};
+    let target = p.items[name] || {};
+    if (target.machine) {
+      // 旧工程可能把多源屏幕上的别的源的通道也存进来了；工程恢复时按机型归属过滤
+      target = filterSnapshotForMachine(target, target.machine);
+      p.items[name] = target;
+    }
     if (target.machine && target.machine !== S.profiles.active) {
       // 工程绑定的是另一个机型：先切后端符号/芯片，再恢复这个工程的界面配置
       const ok = await switchMachine(target.machine);
@@ -3397,7 +3653,9 @@
 
   function exportProject() {
     const p = readProjects();
-    const data = Object.assign(currentSnapshot(), { name: p.active, savedAt: new Date().toISOString() });
+    const data = Object.assign(
+      filterSnapshotForMachine(currentSnapshot(), S.profiles.active),
+      { name: p.active, savedAt: new Date().toISOString() });
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -3419,13 +3677,14 @@
         const ok = await switchMachine(data.machine);
         if (!ok) throw new Error('导入的工程绑定机型 ' + data.machine + '，切换失败');
       }
+      const clean = filterSnapshotForMachine(data, data.machine || S.profiles.active);
       const p = readProjects();
       let name = (data.name || file.name.replace(/\.json$/i, '') || '导入工程').trim();
       if (p.items[name] && !confirm('工程“' + name + '”已存在，覆盖？')) return;
-      p.items[name] = data;
+      p.items[name] = clean;
       p.active = name;
       writeProjects(p);
-      writeCfgRaw(JSON.stringify(data));
+      writeCfgRaw(JSON.stringify(clean));
       S.samples = [];
       S.lastT = 0;
       restoreConfig();
@@ -3486,11 +3745,21 @@
   }
 
   function adoptSharedConfig(list, rate, opts = {}) {
+    // 回看历史会话：屏幕上是“当时那次录制”的固定通道，不能被实时共享配置替换，
+    // 否则 resetChartTimeline() 会把整体视图踢回实时（历史波形一闪而过）。
+    if (S.viewSession) return;
     const pushLocal = opts.pushLocal !== false;
     const incoming = (list || []).filter((x) => x && (x.key || x.id || x.name));
     const prev = new Map(S.rows);
     const prevChannelKey = S.lastChannelKey || '';
     const incomingKey = configKeyOf(incoming, rate);
+    // 启动时 restoreConfig/hydrate 已经按服务器配置恢复过：SSE hello 再收到
+    // 同一套通道时不要再 clear/重建一遍，否则列表和图例会“闪一下”。
+    if (!opts.force && S.rows.size && incomingKey === monitorKey()) {
+      S.lastConfigKey = incomingKey;
+      S.configDirty = false;
+      return;
+    }
     S.rows.clear();
     for (const item of incoming) {
       const itemKey = String(item.key || item.id || item.name || '');
@@ -3540,6 +3809,9 @@
     S.lastConfigKey = incomingKey;
     S.configDirty = false;
     S.profileConfigRestored = false;   // 当前通道来自服务器共享集，不是机型存档
+    // 记下“刚采纳的服务器快照”：用户没改任何东西之前，自动保存不得把它
+    // 回写成机型 config.json（否则打开页面就会覆盖机型配置）。
+    S.adoptedProfileKey = JSON.stringify({ m: monitorKey(), w: waveLayoutPayload() });
     saveLocal();
     sendViewState(true);
     loadHistory();
@@ -3568,6 +3840,8 @@
   }
 
   function sendConfig(force = false) {
+    // 正在回看历史会话：屏幕上的通道属于“当时那次录制”，不能推给实时采样
+    if (S.viewSession) { S.configDirty = false; return; }
     S.configDirty = true;
     if (S.configTimer) clearTimeout(S.configTimer);
     const run = async () => {
@@ -4010,15 +4284,19 @@
         } else if (sharePending) {
           // 分享正在/即将应用: 不要先用服务器旧配置覆盖
           maybeApplyShare();
-        } else if (clients <= 1 && S.rows.size && S.profileConfigRestored) {
-          // 当前机型有本地 config.json：以它为权威推给服务器。否则服务端上一
-          // 次的共享采样集会把该机型的存档覆盖成同一套（页面一开就“变回去”）。
-          sendConfig(true).then(loadHistory);
         } else if (clients <= 1 && S.rows.size) {
-          // 本地没有机型存档时才采用服务端当前采样集。
-          const serverActive = sourceConnected(msg.status?.source) &&
+          // 服务端已经在采样时采纳共享集：保留服务端历史，不因启动时切换
+          // 通道而清空（adoptSharedConfig 会设置 adoptedProfileKey，未编辑
+          // 前不会回写机型 config.json）。
+          const anyLive = (msg.status?.sources || []).some(
+            (x) => x && x.connected && !x.error);
+          const serverActive = (anyLive || sourceConnected(msg.status?.source)) &&
             !(msg.status?.sampler && msg.status.sampler.error);
-          if (serverActive && shared.length) {
+          // 即使源已断开，只要服务端 history 里还有波形，也先采纳服务端
+          // 的通道集合把历史画出来；否则启动时 sendConfig 换通道会把旧列
+          // 变 null，页面看起来就是“历史加载不出来”。
+          const serverHasHistory = Number(msg.status?.sampler?.history || 0) > 0;
+          if ((serverActive || serverHasHistory) && shared.length) {
             adoptSharedConfig(shared, msg.config?.rate, { pushLocal: false });
           } else {
             sendConfig(true).then(loadHistory);
@@ -4145,7 +4423,10 @@
 
   function channelValue(row, vals) {
     const i = row.ci;
-    if (i < 0 || i >= vals.length) return null;
+    // 只显示“当前在采样集里”的行：ci 是 syncChannels() 按 S.signals 排的列号，
+    // 行被移出采样集后必须视为无值，不能拿旧列号去读别人的数据。
+    if (i === undefined || i < 0 || i >= vals.length) return null;
+    if (S.signals[i] !== row) return null;
     const raw = vals[i];
     if (raw === undefined || raw === null) return null;
     const v = raw * row.scale + row.offset;
@@ -4179,7 +4460,8 @@
       return n ? sum / n : null;
     }
     const i = row.ci;
-    if (i < 0 || i >= vals.length) return null;
+    if (i === undefined || i < 0 || i >= vals.length) return null;
+    if (S.signals[i] !== row) return null;
     const v = vals[i];
     return v === undefined || v === null || !isFinite(v) ? null : v;
   }
@@ -4261,6 +4543,9 @@
     const vals = last[1];
     // 目录/波形列表/图例/数值表里的实时值
     for (const row of S.rows.values()) {
+      // 没进采样集的行（表/波/支撑全关）保持“—”，不要因为历史 ci 或
+      // 空列显示成“--”，更不能显示别的通道的值。
+      if (row.ci === undefined || row.ci < 0 || S.signals[row.ci] !== row) continue;
       const txt = rowValueText(row, vals);
       const sel = S.selRows.get(row.id);
       if (sel) { const el = sel.querySelector('.sel-val'); if (el) el.textContent = txt; }
@@ -4398,6 +4683,9 @@
       S.profiles.active = st.profiles.active || oldActive;
       S.profiles.loaded = true;
       if (oldActive !== S.profiles.active) {
+        // 服务端换了当前机型（切源/外部 API）：屏幕上的通道先当作“采纳”，
+        // 未编辑前不自动回写新机型的 config.json。
+        S.adoptedProfileKey = JSON.stringify({ m: monitorKey(), w: waveLayoutPayload() });
         renderMachines();
         updateProjectUI();
       }
@@ -4573,12 +4861,13 @@
     for (const src of S.sources || []) {
       const el = document.createElement('div');
       const connected = !!src.connected;
+      const errText = src.error ? String(src.error) : '';
       el.className = 'source-hero' + (src.id === S.activeSource ? ' active' : '') +
-        (connected ? '' : ' off');
+        (connected ? '' : ' off') + (errText ? ' has-error' : '');
       el.dataset.source = src.id;
       el.style.setProperty('--src', src.color || '#22d3ee');
-      const state = src.error ? ('错误: ' + brief(src.error)) : (connected ? '已连接' : '等待连接');
-      const stateCls = src.error ? 'err' : (connected ? 'ok' : '');
+      const state = errText ? '连接错误' : (connected ? '已连接' : '等待连接');
+      const stateCls = errText ? 'err' : (connected ? 'ok' : '');
       const rate = fmtAxis(src.rate_actual || src.rate || 0);
       const prof = src.profile_name || src.profile || '—';
       const mcu = src.mcu ? (' · ' + src.mcu) : '';
@@ -4592,7 +4881,10 @@
         '<button class="sh-btn" data-src-act="connect">' + (connected ? '断开' : '连接') + '</button>' +
         '<button class="sh-btn" data-src-act="edit" title="编辑当前源连接">编辑</button>' +
         (multi ? '<button class="sh-btn danger" data-src-act="remove" title="移除该输入源">×</button>' : '') +
-        '</span></div>';
+        '</span></div>' +
+        (errText
+          ? '<div class="sh-error" title="' + esc(errText) + '">' + esc(errText) + '</div>'
+          : '');
       box.appendChild(el);
     }
   }
@@ -4601,12 +4893,60 @@
     const box = D.sourceChips;
     if (!box) return;
     const list = S.sources || [];
-    const uiKey = JSON.stringify(list.map((x) => [x.id, x.label, x.color])) + '|' + S.activeSource;
+    const waves = S.ui.tab === 'waves';
+    const rows = waves ? selectedRows() : [];
+    const counts = new Map();
+    for (const row of rows) {
+      const sid = rowGroupSource(row);
+      counts.set(sid, (counts.get(sid) || 0) + 1);
+    }
+    if (waves && S.ui.selSource && !counts.has(String(S.ui.selSource))) {
+      S.ui.selSource = '';
+    }
+    const uiKey = JSON.stringify({
+      tab: S.ui.tab,
+      active: S.activeSource,
+      sel: S.ui.selSource,
+      list: list.map((x) => [x.id, x.label, x.color]),
+      counts: waves ? Array.from(counts.entries()) : null,
+    });
     if (uiKey === S.sourceChipKey) return;
     S.sourceChipKey = uiKey;
-    if (list.length <= 1) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+    if (list.length <= 1) {
+      box.classList.add('hidden');
+      box.innerHTML = '';
+      return;
+    }
     box.classList.remove('hidden');
     box.innerHTML = '';
+    if (waves) {
+      // “已选择”页：这一行固定在同一位置，只做本页的源筛选，不切换当前源。
+      const addChip = (sid, label, n, color) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'source-chip'
+          + (String(S.ui.selSource || '') === String(sid || '') ? ' active' : '');
+        if (color) b.style.setProperty('--src', color);
+        b.dataset.source = sid;
+        b.innerHTML = '<span class="sdot"></span>' + esc(label)
+          + '<span class="chip-n">' + n + '</span>';
+        b.title = sid ? ('只看 ' + label + '（' + n + ' 路）') : ('全部源（' + n + ' 路）');
+        box.appendChild(b);
+      };
+      addChip('', '全部', rows.length, '');
+      const order = new Map(list.map((x, i) => [x.id, i]));
+      const sids = Array.from(counts.keys()).sort((a, b) => {
+        const ai = order.has(a) ? order.get(a) : 999;
+        const bi = order.has(b) ? order.get(b) : 999;
+        return ai === bi ? String(a).localeCompare(String(b)) : ai - bi;
+      });
+      for (const sid of sids) {
+        const src = sourceInfo(sid);
+        addChip(sid, src ? (src.label || src.id) : selSourceName(sid),
+          counts.get(sid) || 0, (src && src.color) || '#5c7089');
+      }
+      return;
+    }
     for (const src of list) {
       const b = document.createElement('button');
       b.type = 'button';
@@ -4870,13 +5210,23 @@
       if (!res.ok) throw new Error(res.error || '连接失败');
       disarmWrite('');
       resumeOnConnect();
+      if (S.viewSession) await openSession('');   // 连上实时源就离开历史回看
       await loadSources();
       await refreshStatus();
       await sendConfig(true);
       toast('已连接输入源: ' + (src.label || sid), 'ok');
     } catch (e) {
-      toast('连接失败: ' + brief(e.message), 'err');
+      const msg = String(e.message || e || '连接失败');
+      toast('连接失败（' + (src.label || sid) + '）: ' + brief(msg), 'err');
       await loadSources();
+      // 旧版服务端可能只把错误放进 HTTP 响应、没写 sources[].error；
+      // 这里兜底写回对应的源，让错误一定出现在该调试器卡片上。
+      const cur = sourceInfo(sid);
+      if (cur && !cur.error) {
+        cur.error = msg;
+        S.sourceHeroKey = '';
+        renderSourceHeros();
+      }
     }
   }
 
@@ -4924,14 +5274,23 @@
     D.sigCount.textContent = String(visibleRowCount());
     if (D.selCount) D.selCount.textContent = String(selectedRows().length);
     D.search.placeholder = tab === 'periph' ? '搜索外设 / 寄存器 / 位' : tab === 'custom' ? '自定义地址'
-      : tab === 'waves' ? '搜索已选择 / 分组' : '搜索变量 / 寄存器 / 地址';
+      : tab === 'waves' ? '搜索已选择 / 源名 / 分组' : '搜索变量 / 寄存器 / 地址';
     const viewRow = document.querySelector('.view-row');
-    if (viewRow) viewRow.classList.toggle('hidden', tab === 'waves');
+    const wavesTab = tab === 'waves';
+    // 这一行在所有 tab 都保留：变量/外设/自定义显示“列表/树/全部收起”，
+    // 已选择页显示“按源/按分组 + 提示”。位置固定，切 tab 不再上下跳。
+    if (viewRow) viewRow.classList.remove('hidden');
+    if (D.viewSeg) D.viewSeg.classList.toggle('hidden', wavesTab);
     if (D.viewNote) {
-      D.viewNote.textContent = tab === 'waves'
-        ? '分组 · 独立轴 / 共享轴 · 拖动合并'
-        : (tab === 'periph' ? '按外设分组' : tab === 'vars' ? '按对象分组' : '任意地址');
+      D.viewNote.classList.toggle('hidden', wavesTab);
+      if (!wavesTab) {
+        D.viewNote.textContent = tab === 'periph' ? '按外设分组'
+          : tab === 'vars' ? '按对象分组' : '任意地址';
+      }
     }
+    if (D.btnCollapseAll) D.btnCollapseAll.classList.toggle('hidden', wavesTab);
+    if (D.selToolbar) D.selToolbar.classList.toggle('hidden', !wavesTab);
+    if (wavesTab) renderSelectedToolbar();
     // 树视图暂时下线（按钮保留，后续替换）：统一走列表
     S.ui.view = 'list';
     if (tab === 'vars') {
@@ -4939,10 +5298,13 @@
     } else if (tab === 'periph') {
       renderPeriph(body, q);
     } else if (tab === 'waves') {
-      renderWaveList(body, q);
+      renderSelectedPage(body, q);
     } else {
       renderCustom(body);
     }
+    // 源筛选行在所有 tab 都占同一位置：变量/外设/自定义切当前源，
+    // 已选择页则筛选本页的多源列表，避免切 tab 时整块上下跳。
+    renderSourceChips();
   }
 
   function waveRowToggles(row) {
@@ -5019,18 +5381,166 @@
     body.appendChild(details);
   }
 
-  function renderWaveList(body, q) {
-    body.innerHTML = '';
-    const top = document.createElement('div');
-    top.className = 'wave-top';
-    const add = document.createElement('button');
-    add.className = 'mini';
-    add.textContent = '+ 新建分组';
-    add.title = '新建共享坐标轴分组，再把波形拖进去';
-    add.addEventListener('click', addWaveGroup);
+  // “已选择”页 = 跨源汇总页：变量 / 外设 / 自定义仍是当前源的三个独立选择器，
+  // 这里则把工作区内所有源的已选择信号放在同一页；默认按源分组，也可切回波形分组。
+  function selectedRowMatches(row, q) {
+    if (!q) return true;
+    return matchText([
+      row.name, shortName(row.name || ''), rowDisplayName(row),
+      sourceLabel(row.source), hex(row.addr), row.desc,
+    ], q);
+  }
+
+  function waveGroupLabel(id) {
+    const gid = String(id || 'default');
+    const g = (S.wave.groups || []).find((x) => x.id === gid);
+    if (!g) return '默认';
+    return gid === 'default' ? '默认' : String(g.name || gid).slice(0, 6);
+  }
+
+  function rowGroupSource(row) {
+    const sid = String((row && row.source) || '');
+    if (sid) return sid;
+    return row && row.kind === 'virtual' ? '__virtual__' : '';
+  }
+
+  function selSourceName(sid) {
+    const s = String(sid || '');
+    if (s === '__virtual__') return '虚拟信号';
+    if (!s) return '未归属源';
+    return sourceLabel(s) || s;
+  }
+
+  function selectedRowElement(row, opts = {}) {
+    const el = document.createElement('div');
+    el.className = 'wave-row sel-row' + (!row.table && !row.plot ? ' local-hidden' : '');
+    el.dataset.id = row.id;
+    const baseTitle = row.kind === 'virtual'
+      ? row.name + ' · ' + (row.sourceIds || []).length + ' 个数组元素平均'
+      : hex(row.addr) + ' · ' + row.name;
+    el.title = opts.draggable ? baseTitle + '\n拖动到别的分组可共享坐标轴' : baseTitle;
+    if (opts.draggable) el.draggable = true;
+
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    dot.style.background = row.color;
+    dot.style.color = row.color;
+
+    const nm = document.createElement('span');
+    nm.className = 'wave-name';
+    nm.textContent = opts.plainName ? shortName(row.name || row.id) : rowDisplayName(row);
+
+    const val = document.createElement('span');
+    val.className = 'wave-val';
+    val.textContent = '—';
+
+    const actions = document.createElement('span');
+    actions.className = 'wave-actions';
+    if (opts.tag) {
+      const tag = document.createElement('span');
+      tag.className = 'wave-axis-tag';
+      tag.textContent = opts.tag;
+      tag.title = opts.tagTitle || opts.tag;
+      actions.append(tag);
+    }
+    const viewers = otherViewersFor(row.id);
+    if (viewers.length) {
+      const vw = document.createElement('span');
+      vw.className = 'wave-viewers';
+      vw.textContent = '其他端 ' + viewers.length;
+      vw.title = viewers.map((p) => p.label || ('客户端 ' + p.no)).join('、') + ' 正在查看';
+      actions.append(vw);
+    }
+    const rm = document.createElement('button');
+    rm.className = 'sel-x';
+    rm.textContent = '×';
+    rm.title = '从共享监视集移除（会同步到所有客户端）';
+    rm.addEventListener('click', (e) => { e.stopPropagation(); confirmRemoveMonitor(row); });
+    actions.append(rm);
+
+    el.addEventListener('click', (e) => {
+      if (e.target.closest('button') || e.target.closest('.sig-toggles')) return;
+      setFocus(row.id, true);
+    });
+    if (opts.draggable) {
+      el.addEventListener('dragstart', (e) => {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', row.id);
+        el.classList.add('dragging');
+      });
+      el.addEventListener('dragend', () => el.classList.remove('dragging'));
+    }
+    el.append(dot, nm, val, waveRowToggles(row), actions);
+    S.liveRows.set(row.id, val);
+    return el;
+  }
+
+  function renderSelectedToolbar() {
+    const box = D.selToolbar;
+    if (!box) return;
+    const mode = S.ui.selView === 'group' ? 'group' : 'source';
+    box.innerHTML = '';
+    const seg = document.createElement('div');
+    seg.className = 'sel-mode';
+    seg.setAttribute('role', 'group');
+    seg.setAttribute('aria-label', '已选择视图');
+    for (const [id, label, tip] of [
+      ['source', '按源', '按输入源汇总所有已选择信号（默认）'],
+      ['group', '按分组', '按波形分组 / 坐标轴查看，可拖动行合并'],
+    ]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = id === mode ? 'active' : '';
+      b.textContent = label;
+      b.title = tip;
+      b.setAttribute('aria-pressed', id === mode ? 'true' : 'false');
+      b.addEventListener('click', () => {
+        if (S.ui.selView === id) return;
+        S.ui.selView = id;
+        renderCatalog();
+      });
+      seg.append(b);
+    }
     const hint = document.createElement('span');
-    hint.className = 'wave-hint';
-    hint.textContent = '本端 ' + (S.clientLabel || '?') + ' · 共享 ' + ((S.presence && S.presence.length) || 1) + ' 端 · 表/波/支撑决定采样；写不参与 · 拖动行 = 共享轴';
+    hint.className = 'sel-hint';
+    hint.textContent = mode === 'group'
+      ? '拖动行 = 同一坐标轴 · 表/波决定本端显示'
+      : '所有源同页 · 表/波/写逐行开关';
+    box.append(seg, hint);
+  }
+
+  function buildSelectedTop(all, ordered, filterSid, pool) {
+    const top = document.createElement('div');
+    top.className = 'sel-top';
+
+    const head = document.createElement('div');
+    head.className = 'sel-top-row';
+    const title = document.createElement('div');
+    title.className = 'sel-title';
+    const realSources = ordered.filter((sid) => sid && sid !== '__virtual__').length;
+    title.innerHTML = '已选择 <b>' + all.length + '</b> 路 · <span class="sel-src-n">'
+      + realSources + '</span> 源'
+      + (filterSid
+        ? ' · <span class="sel-cur-src">' + esc(selSourceName(filterSid))
+          + ' ' + pool.length + '</span>'
+        : '');
+    const actions = document.createElement('div');
+    actions.className = 'sel-actions';
+    // 两个按钮在“按源/按分组”下都固定存在，避免切换时“分享”左右跳
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'mini';
+    add.textContent = '+ 分组';
+    add.title = '新建共享坐标轴分组；在按源视图下会自动切到按分组';
+    add.addEventListener('click', () => {
+      const before = S.wave.groups.length;
+      addWaveGroup();
+      if (S.wave.groups.length > before && S.ui.selView !== 'group') {
+        S.ui.selView = 'group';
+        renderCatalog();
+      }
+    });
+    actions.append(add);
     const share = document.createElement('button');
     share.type = 'button';
     share.className = 'mini';
@@ -5039,18 +5549,125 @@
     share.addEventListener('click', () => {
       shareViewLink().catch((e) => toast('生成分享链接失败: ' + brief(e.message), 'err'));
     });
-    top.append(add, share, hint);
-    body.appendChild(top);
-    renderRemoteLayouts(body);
+    actions.append(share);
+    head.append(title, actions);
 
+    top.append(head);
+    return top;
+  }
+
+  function renderSelectedPage(body, q) {
+    body.innerHTML = '';
+    const all = selectedRows();
+    const counts = new Map();
+    const ordered = [];
+    for (const row of all) {
+      const sid = rowGroupSource(row);
+      if (!counts.has(sid)) { counts.set(sid, 0); ordered.push(sid); }
+      counts.set(sid, counts.get(sid) + 1);
+    }
+    if (S.ui.selSource && !counts.has(String(S.ui.selSource))) S.ui.selSource = '';
+    const filterSid = String(S.ui.selSource || '');
+    // 兼容旧存档/外部快照里的值
+    const mode = S.ui.selView === 'group' ? 'group' : 'source';
+    const pool = filterSid ? all.filter((row) => rowGroupSource(row) === filterSid) : all;
+    const visible = q ? pool.filter((row) => selectedRowMatches(row, q)) : pool;
+
+    body.appendChild(buildSelectedTop(all, ordered, filterSid, pool));
+    if (!all.length) {
+      const empty = document.createElement('div');
+      empty.className = 'cat-empty muted';
+      empty.textContent = '还没有已选择信号；在 变量 / 外设 / 自定义 里点“表/波”加入，所有源的信号都会汇总到这里';
+      body.appendChild(empty);
+      return;
+    }
+    if (!visible.length) {
+      const empty = document.createElement('div');
+      empty.className = 'cat-empty muted';
+      empty.textContent = q ? '没有匹配的已选择项' : '该源还没有已选择信号';
+      body.appendChild(empty);
+      return;
+    }
+    if (mode === 'group') renderSelectedByGroup(body, visible, filterSid, q);
+    else renderSelectedBySource(body, visible, ordered);
+    if (S.samples.length) refreshLiveValues();
+  }
+
+  function renderSelectedBySource(body, rows, ordered) {
+    const bySrc = new Map();
+    for (const row of rows) {
+      const sid = rowGroupSource(row);
+      if (!bySrc.has(sid)) bySrc.set(sid, []);
+      bySrc.get(sid).push(row);
+    }
+    const order = new Map(ordered.map((sid, i) => [sid, i]));
+    const sids = Array.from(bySrc.keys()).sort((a, b) => {
+      const ai = order.has(a) ? order.get(a) : 999;
+      const bi = order.has(b) ? order.get(b) : 999;
+      return ai === bi ? String(a).localeCompare(String(b)) : ai - bi;
+    });
+    for (const sid of sids) {
+      const list = bySrc.get(sid) || [];
+      const src = sourceInfo(sid);
+      const box = document.createElement('div');
+      box.className = 'sel-src';
+      box.dataset.source = sid;
+      box.style.setProperty('--src', (src && src.color) || '#5c7089');
+      const head = document.createElement('div');
+      head.className = 'sel-src-head';
+      const dot = document.createElement('span');
+      dot.className = 'sdot';
+      const name = document.createElement('span');
+      name.className = 'sel-src-name';
+      name.textContent = src ? (src.label || src.id) : selSourceName(sid);
+      name.title = name.textContent;
+      const meta = document.createElement('span');
+      meta.className = 'sel-src-meta';
+      const bits = [];
+      if (src) {
+        const prof = src.profile_name || src.profile || '';
+        if (prof) bits.push(prof);
+        const rate = Number(src.rate_actual || src.rate || 0);
+        if (rate) bits.push(fmtAxis(rate) + ' Hz');
+      } else if (sid === '__virtual__') {
+        bits.push('本地平均');
+      } else {
+        bits.push('源已移除');
+      }
+      bits.push(list.length + ' 路');
+      meta.textContent = bits.join(' · ');
+      meta.title = meta.textContent;
+      head.append(dot, name, meta);
+      if (src) {
+        const state = document.createElement('span');
+        state.className = 'sel-src-state'
+          + (src.error ? ' err' : (src.connected ? ' ok' : ''));
+        state.textContent = src.error ? '错误' : (src.connected ? '已连接' : '未连接');
+        if (src.error) state.title = String(src.error);
+        head.append(state);
+      }
+      const inner = document.createElement('div');
+      inner.className = 'sel-src-body';
+      for (const row of list) {
+        inner.appendChild(selectedRowElement(row, {
+          plainName: true,
+          tag: waveGroupLabel(row.groupId),
+          tagTitle: '波形分组：' + waveGroupLabel(row.groupId),
+        }));
+      }
+      box.append(head, inner);
+      body.appendChild(box);
+    }
+  }
+
+  function renderSelectedByGroup(body, rows, filterSid, q) {
+    renderRemoteLayouts(body);
     let shown = 0;
     for (const g of S.wave.groups) {
-      // “已选择”页包含表、波两种选中行（原 selected-block 已移除）
-      const all = selectedRows().filter((row) => (row.groupId || 'default') === g.id);
-      const rows = q
-        ? all.filter((row) => matchText([row.name, shortName(row.name), g.name], q))
-        : all;
-      if (q && !rows.length && !String(g.name).toLowerCase().includes(q)) continue;
+      const inGroup = rows.filter((row) => (row.groupId || 'default') === g.id);
+      const nameHit = !!q && String(g.name || '').toLowerCase().includes(q);
+      // 有搜索/源过滤时，空分组不再占位
+      if ((q || filterSid) && !inGroup.length && !nameHit) continue;
       shown++;
       const box = document.createElement('div');
       box.className = 'wave-group' + (g.visible === false ? ' off' : '');
@@ -5069,7 +5686,7 @@
       name.textContent = g.name;
       const meta = document.createElement('span');
       meta.className = 'wg-meta';
-      meta.textContent = (g.auto ? '独立轴' : '共享轴') + ' · ' + all.length;
+      meta.textContent = (g.auto ? '独立轴' : '共享轴') + ' · ' + inGroup.length;
       head.append(eye, name, meta);
       if (g.id !== 'default') {
         const del = document.createElement('button');
@@ -5082,63 +5699,18 @@
 
       const inner = document.createElement('div');
       inner.className = 'wg-body';
-      if (!rows.length) {
+      if (!inGroup.length) {
         const empty = document.createElement('div');
         empty.className = 'wg-empty';
         empty.textContent = '拖动波形到这里' + (g.auto ? '（默认分组内每路独立轴）' : '（共享一个坐标轴）');
         inner.appendChild(empty);
       }
-      for (const row of rows) {
-        const el = document.createElement('div');
-        el.className = 'wave-row' + (!row.table && !row.plot ? ' local-hidden' : '');
-        el.dataset.id = row.id;
-        el.draggable = true;
-        el.title = (row.kind === 'virtual' ? row.name : hex(row.addr) + ' · ' + row.name) +
-          '\n拖动到别的分组可共享坐标轴';
-        const dot = document.createElement('span');
-        dot.className = 'dot';
-        dot.style.background = row.color;
-        dot.style.color = row.color;
-        const nm = document.createElement('span');
-        nm.className = 'wave-name';
-        nm.textContent = rowDisplayName(row);
-        const val = document.createElement('span');
-        val.className = 'wave-val';
-        val.textContent = '—';
-        const tag = document.createElement('span');
-        tag.className = 'wave-axis-tag';
-        tag.textContent = g.auto ? '独立' : '共享';
-        const rm = document.createElement('button');
-        rm.className = 'sel-x';
-        rm.textContent = '×';
-        rm.title = '从已选择移除';
-        rm.title = '从共享监视集移除（会同步到所有客户端）';
-        rm.addEventListener('click', (e) => { e.stopPropagation(); confirmRemoveMonitor(row); });
-        const toggles = waveRowToggles(row);
-        const actions = document.createElement('span');
-        actions.className = 'wave-actions';
-        const viewers = otherViewersFor(row.id);
-        if (viewers.length) {
-          const vw = document.createElement('span');
-          vw.className = 'wave-viewers';
-          vw.textContent = '其他端 ' + viewers.length;
-          vw.title = viewers.map((p) => p.label || ('客户端 ' + p.no)).join('、') + ' 正在查看';
-          actions.append(vw);
-        }
-        actions.append(tag, rm);
-        el.addEventListener('click', (e) => {
-          if (e.target.closest('button') || e.target.closest('.sig-toggles')) return;
-          setFocus(row.id, true);
-        });
-        el.addEventListener('dragstart', (e) => {
-          e.dataTransfer.effectAllowed = 'move';
-          e.dataTransfer.setData('text/plain', row.id);
-          el.classList.add('dragging');
-        });
-        el.addEventListener('dragend', () => el.classList.remove('dragging'));
-        el.append(dot, nm, val, toggles, actions);
-        inner.appendChild(el);
-        S.liveRows.set(row.id, val);
+      for (const row of inGroup) {
+        inner.appendChild(selectedRowElement(row, {
+          draggable: true,
+          tag: g.auto ? '独立' : '共享',
+          tagTitle: g.auto ? '独立坐标轴' : '共享坐标轴',
+        }));
       }
 
       const markOver = (on) => { box.classList.toggle('drop-over', on); };
@@ -6254,6 +6826,8 @@
   function timelineBounds() {
     const cache = cacheTimelineBounds();
     const live = sampleTimelineBounds();
+    // 回看历史会话：只显示那段录制的时间轴，不混入当前进程的实时时间戳
+    if (S.viewSession) return cache || live;
     if (!cache) return live;
     if (!live) return cache;
     // 轨道起点用服务端缓存（完整录制周期）；终点取缓存尾部或尚未落盘的实时尾巴。
@@ -6514,6 +7088,7 @@
       else if (saved) state = '已保存';
       else if (session && (c.active || clearable)) state = c.active ? '未保存' : '可清理';
       else if (session) state = '未保存';
+      if (S.viewSession) state = '回看中';
       D.tlCacheState.textContent = ' · ' + state;
     }
     if (D.tlCacheSave) D.tlCacheSave.classList.toggle('hidden', !session || saved);
@@ -6524,6 +7099,8 @@
     if (c.error) bits.push(c.error);
     D.tlCache.title = '服务端分块压缩缓存（本地，不上传）' +
       (bits.length ? '\n' + bits.join(' · ') : '') +
+      (S.viewSession ? '\n正在回看历史会话 ' + S.viewSession +
+        '（下拉框选“实时会话”回到实时）' : '') +
       (clearable && !saved ? '\n会话未保存：退出后可被清理' : '') +
       '\n总上限 ' + fmtBytes(c.limit_bytes) + '，满了先清未保存会话，再覆盖最旧已保存会话';
   }
@@ -6533,15 +7110,28 @@
     S.cacheInfoBusy = true;
     let next = null;
     try {
-      const r = await fetchJSON('/api/record-cache', { timeout: 6000 });
+      // 回看历史会话时显式带 session：即使实时采样换了会话，缓存信息也稳定指向它
+      const q = S.viewSession ? ('?session=' + encodeURIComponent(S.viewSession)) : '';
+      const r = await fetchJSON('/api/record-cache' + q, { timeout: 6000 });
       if (r && r.ok !== false) next = r;
-      else next = { ok: false, enabled: false, error: (r && r.error) || '缓存不可用' };
+      else next = { ok: false, enabled: false,
+                    error: (r && r.error) || '缓存不可用' };
     } catch (e) {
       next = { ok: false, enabled: false, error: brief(e.message || String(e)) };
     } finally {
       S.cacheInfoBusy = false;
     }
     if (!next) return;
+    if (next.ok === false && next.enabled === false) {
+      // 单次轮询失败（LAN 抖动 / 服务端在忙）不能把“完整历史范围”清掉：
+      // 一旦 bounds 变 null，整体视图会退回实时，历史波形就“一闪而过”。
+      if (S.cacheInfo && S.cacheInfo.enabled && Number(S.cacheInfo.count) > 0) {
+        S.cacheInfo = Object.assign({}, S.cacheInfo,
+          { error: next.error || '缓存轮询失败（保留上一次范围）' });
+        updateCacheUI();
+        return;
+      }
+    }
     const prev = S.cacheInfo;
     const prevUsable = !!prev && prev.enabled && Number(prev.count) > 0;
     const prevSession = prev && prev.session;
@@ -6572,7 +7162,11 @@
   function startCachePolling() {
     if (S.cacheInfoTimer) clearInterval(S.cacheInfoTimer);
     refreshCacheInfo(true);
+    refreshSessions(true);
     S.cacheInfoTimer = setInterval(() => refreshCacheInfo(false), 4000);
+    // 会话列表变化不频繁：跟缓存信息错开，10 秒刷新一次
+    if (S.sessionsTimer) clearInterval(S.sessionsTimer);
+    S.sessionsTimer = setInterval(() => refreshSessions(false), 10000);
   }
 
   async function saveCacheSession() {
@@ -6580,7 +7174,7 @@
     S.cacheSaveBusy = true;
     D.tlCacheSave.disabled = true;
     try {
-      const r = await post('/api/record-cache/save', {});
+      const r = await post('/api/record-cache/save', { session: S.viewSession || '' });
       if (!r || !r.ok) throw new Error((r && r.error) || '保存失败');
       S.cacheInfo = r;
       updateCacheUI();
@@ -6591,6 +7185,188 @@
       S.cacheSaveBusy = false;
       if (D.tlCacheSave) D.tlCacheSave.disabled = false;
     }
+  }
+
+  // ---------------------------------------------------------------- 历史录制会话
+  // 每个录制会话在服务端有独立 uid：当时固定的通道列 + 机型 + 前端配置快照 +
+  // 分块波形。重启/换浏览器后可以把任意一个会话原样打开回看。
+  function fmtSessionTime(ts) {
+    const n = Number(ts) || 0;
+    if (!n) return '--';
+    const d = new Date(n * 1000);
+    return (d.getMonth() + 1) + '/' + d.getDate() + ' ' +
+      pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  }
+
+  function sessionUid(s) {
+    return String((s && (s.uid || s.id)) || '');
+  }
+
+  function sessionLabel(s) {
+    const bits = [fmtSessionTime(s.created)];
+    if (s.machine) bits.push(s.machine);
+    const ch = (s.signals || []).length;
+    bits.push(ch + ' 通道');
+    if (Number(s.count) > 0) bits.push(fmtInt(s.count) + ' 点');
+    if (s.saved) bits.push('已固定');
+    return bits.join(' · ');
+  }
+
+  function renderSessionSelect() {
+    const sel = D.tlSessionSel;
+    if (!sel) return;
+    const list = S.sessions || [];
+    sel.innerHTML = '';
+    const live = document.createElement('option');
+    live.value = '';
+    const liveBits = ['实时会话'];
+    if (S.cacheInfo && S.cacheInfo.live_session) liveBits.push('录制中');
+    else liveBits.push('（当前进程）');
+    live.textContent = liveBits.join(' · ');
+    sel.appendChild(live);
+    for (const s of list) {
+      const uid = sessionUid(s);
+      if (!uid) continue;
+      const o = document.createElement('option');
+      o.value = uid;
+      o.textContent = (s.active ? '● ' : '') + sessionLabel(s) + ' · ' + uid.slice(-6);
+      o.title = uid + ((s.signals || []).length
+        ? '\n通道: ' + (s.signals || []).map((x) => x.name || x.id).join(', ') : '');
+      sel.appendChild(o);
+    }
+    const cur = S.viewSession || '';
+    sel.value = list.some((s) => sessionUid(s) === cur) ? cur : '';
+    sel.classList.toggle('viewing', !!S.viewSession);
+    sel.title = S.viewSession
+      ? '正在回看历史会话 ' + S.viewSession + '（选“实时会话”回到实时）'
+      : '历史录制会话：每个会话有自己的 uid、机型和固定通道';
+  }
+
+  async function refreshSessions(force) {
+    if (S.sessionsBusy) return;
+    S.sessionsBusy = true;
+    try {
+      const r = await fetchJSON('/api/record-cache/sessions', { timeout: 6000 });
+      if (r && r.ok) {
+        S.sessions = Array.isArray(r.sessions) ? r.sessions : [];
+      }
+    } catch (e) {
+      // 老服务端没有该接口：保持空列表，不影响实时
+    } finally {
+      S.sessionsBusy = false;
+    }
+    renderSessionSelect();
+  }
+
+  // 历史会话里的通道可能和当前机型不同：按“录制当时”的配置恢复行/换算/颜色，
+  // 保证画出来的列和当时一致（否则会因列对不上而空白）。
+  function adoptSessionConfig(cfg, meta) {
+    const snapshot = Object.assign({}, cfg || {});
+    let rows = snapshot.rows || snapshot.signals || [];
+    if ((!Array.isArray(rows) || !rows.length) &&
+        meta && Array.isArray(meta.signals) && meta.signals.length) {
+      // 会话没带配置快照时，用会话自己的通道元数据（id/key/addr/size/scale/颜色）重建行，
+      // 至少能把“当时录的那几列”画出来，而不是空白。
+      rows = meta.signals.filter((x) => x && x.id && x.addr !== undefined).map((x) => ({
+        id: String(x.key || x.id), name: String(x.name || x.id),
+        addr: Number(x.addr) >>> 0, size: Number(x.size) || 4, signed: !!x.signed,
+        scale: x.scale === undefined ? 1 : Number(x.scale),
+        offset: x.offset === undefined ? 0 : Number(x.offset),
+        unit: String(x.unit || ''), color: x.color, float: !!x.float,
+        axis: x.axis === 'right' ? 'right' : 'left', table: true, plot: true,
+      }));
+      if (rows.length) snapshot.rows = rows;
+    }
+    if (!Array.isArray(rows) || !rows.length) return false;
+    if (meta && meta.machine && !snapshot.machine) snapshot.machine = meta.machine;
+    // 当前已选择的行能覆盖这次录制的通道时不动 UI，避免打开历史把正在看的布局打乱
+    const have = new Set(Array.from(S.rows.keys()));
+    const need = rows.map((r) => String(r.id || r.key || r.name || ''));
+    const covers = need.every((id) => !id || have.has(id));
+    if (covers) return false;
+    try {
+      restoreConfig(snapshot);
+      renderAfterProjectLoad();
+      return true;
+    } catch (e) {
+      console.warn('[sessions] 恢复历史配置失败', e);
+      return false;
+    }
+  }
+
+  async function openSession(uid) {
+    const id = String(uid || '');
+    try {
+      if (!id) {
+        await post('/api/record-cache/open', { session: '' }, { timeout: 8000 });
+        S.viewSession = '';
+        S.cacheSamples = null;
+        S.cacheRange = null;
+        S.chartFollow = true;
+        S.chartAutoFull = true;
+        S.chartRange = null;
+        S.displaySince = 0;
+        S.samples = [];
+        S.lastT = 0;
+        try {
+          // 先把“当前机型 config.json”恢复成屏幕上的通道（回看时行被换成了当时那套）
+          await hydrateProfileConfigFromServer();
+          restoreConfig();
+          renderAfterProjectLoad();
+        } catch (e) { console.warn('[sessions] 恢复机型配置失败', e); }
+        await refreshCacheInfo(true);
+        await loadHistory();
+        sendConfig(true);          // 回实时：把当前通道重新推给采样
+        syncChartModeUI();
+        updateViewSeg();
+        renderSessionSelect();
+        S.dirty = true;
+        toast('已回到实时会话', 'ok');
+        return;
+      }
+      const r = await post('/api/record-cache/open', { session: id }, { timeout: 15000 });
+      if (!r || r.ok === false) throw new Error((r && r.error) || '打开会话失败');
+      S.viewSession = String(r.session || r.uid || id);
+      const adopted = adoptSessionConfig(r.config || {}, r);
+      // 时间轴切到这段录制（历史会话的时间轴从它自己的起点 0 开始）
+      S.chartFollow = false;
+      S.chartAutoFull = false;
+      S.chartRange = null;
+      S.cacheSamples = [];
+      S.cacheRange = null;
+      await refreshCacheInfo(true);
+      syncAutoFullRange();
+      await loadCacheWindow();
+      syncChartModeUI();
+      updateViewSeg();
+      renderSessionSelect();
+      S.dirty = true;
+      const chans = (r.signals || []).length;
+      toast('已打开历史会话 ' + S.viewSession.slice(-10) + '（' + chans + ' 通道' +
+        (adopted ? '，已恢复当时的配置' : '') + '）', 'ok');
+    } catch (e) {
+      toast('打开历史会话失败: ' + brief(e.message), 'err');
+    }
+  }
+
+  // 重启后服务端还留着上一次录制：没有实时数据时直接把那段波形铺出来。
+  async function maybeRestoreLastSession() {
+    if (S.viewSession) return;
+    if ((S.sources || []).some((x) => x && x.connected)) return;
+    if (S.samples && S.samples.length) return;
+    for (let i = 0; i < 4 && (!S.sessions || !S.sessions.length); i += 1) {
+      await refreshSessions();
+      if (!S.sessions || !S.sessions.length) await new Promise((r2) => setTimeout(r2, 500));
+    }
+    // 只自动打开“和当前机型一致”的最近一次录制：跨机型（或旧版没记机型）的会话
+    // 留在下拉框里让用户手选，免得一开机就把另一套符号/通道铺到界面上。
+    const machine = String((S.profiles && S.profiles.active) || '');
+    if (!machine) return;
+    const pick = (S.sessions || []).find((s) => !s.active && Number(s.count) > 0 &&
+      String(s.machine || '') === machine);
+    if (!pick) return;
+    if (S.cacheInfo && Number(S.cacheInfo.live_count) > 0) return;   // 有实时数据就不抢
+    await openSession(sessionUid(pick));
   }
 
   // overview 当前视图使用的数据序列：缓存窗口覆盖视图时优先用缓存，否则回退实时样本。
@@ -6640,7 +7416,8 @@
     const token = ++S.cacheToken;
     const maxPoints = Math.round(clamp((S.view ? S.view.pw : 900) * 8, 2000, 60000));
     const q = 'start=' + encodeURIComponent(r.start) + '&end=' + encodeURIComponent(r.end) +
-      '&max_points=' + maxPoints;
+      '&max_points=' + maxPoints +
+      (S.viewSession ? '&session=' + encodeURIComponent(S.viewSession) : '');
     try {
       const res = await fetchJSON('/api/record-cache/window?' + q, { timeout: 20000 });
       if (token !== S.cacheToken || S.chartFollow) return;
@@ -6651,20 +7428,29 @@
         S.dirty = true;
         return;
       }
-      const order = (res.signals || []).map((x) => String(x.id));
-      const pos = new Map(order.map((id, i) => [id, i]));
-      const ids = S.signals.map((x) => x.id);
+      // 会话信号列：新会话带 key（源ID::局部ID），老会话只有 id（局部名）。
+      // 两套都按“先 key 再局部名”匹配，多源同名通道也不会串列。
+      const sigList = res.signals || [];
+      const posKey = new Map();
+      const posLocal = new Map();
+      sigList.forEach((x, i) => {
+        if (x.key) posKey.set(String(x.key), i);
+        posLocal.set(String(x.id), i);
+      });
+      const idx = S.signals.map((x) => {
+        const key = String((x && (x.key || x.id)) || '');
+        if (posKey.has(key)) return posKey.get(key);
+        const local = String((x && (x.localId || x.id)) || '');
+        if (posLocal.has(local)) return posLocal.get(local);
+        return undefined;
+      });
       const samples = [];
       for (const row of res.samples) {
         const t = Number(row && row[0]);
         if (!isFinite(t)) continue;
         const vals = (row && row[1]) || [];
-        const mapped = ids.map((id) => {
-          if (!order.length) return null;
-          const i = pos.get(id);
-          return i === undefined ? null : vals[i];
-        });
-        samples.push([t, order.length ? mapped : vals]);
+        const mapped = idx.map((i) => (i === undefined ? null : vals[i]));
+        samples.push([t, sigList.length ? mapped : vals]);
       }
       S.cacheSamples = samples;
       S.cacheRange = { start: r.start, end: r.end };
@@ -6684,6 +7470,7 @@
   let syncServerBusy = false;
   async function syncFromServer() {
     if (syncServerBusy) return;
+    if (S.viewSession) await openSession('');   // 同步是实时语义：先离开历史回看
     syncServerBusy = true;
     const btn = D.btnSyncServer;
     const label = btn ? btn.querySelector('.btn-label') : null;
@@ -8248,6 +9035,11 @@
     D.tlWindow?.addEventListener('pointerdown', (e) => e.stopPropagation());
     D.tlWindow?.addEventListener('pointerdown', onTlPointerDown);
     D.tlCacheSave?.addEventListener('click', (e) => { e.stopPropagation(); saveCacheSession(); });
+    D.tlSessionSel?.addEventListener('change', (e) => {
+      e.stopPropagation();
+      openSession(D.tlSessionSel.value || '');
+    });
+    D.tlSessionSel?.addEventListener('click', (e) => e.stopPropagation());
 
     $('#btnQuickConnect')?.addEventListener('click', () => doConnect('openocd'));
     $('#btnQuickSim')?.addEventListener('click', () => doConnect('sim'));
@@ -8358,6 +9150,12 @@
     D.sourceChips?.addEventListener('click', (e) => {
       const chip = e.target.closest('.source-chip');
       if (!chip) return;
+      if (S.ui.tab === 'waves') {
+        // 已选择页：同一行只筛选本页，不切换当前源
+        S.ui.selSource = chip.dataset.source || '';
+        renderCatalog();
+        return;
+      }
       selectSource(chip.dataset.source || '');
     });
     D.srcAddKind?.addEventListener('change', () => {
@@ -8803,6 +9601,7 @@
   function anaSeries(id, rows, range) {
     const row = anaRow(id);
     if (!row || !rows.length || row.ci === undefined || row.ci < 0) return null;
+    if (S.signals[row.ci] !== row) return null;
     const ci = row.ci;
     const last = rows[rows.length - 1][0];
     const first = range ? Math.max(rows[0][0], range.start) : rows[0][0];
@@ -8823,6 +9622,7 @@
   function anaPair(xid, yid, rows, range) {
     const rx = anaRow(xid), ry = anaRow(yid);
     if (!rx || !ry || rx.ci < 0 || ry.ci < 0 || !rows.length) return null;
+    if (S.signals[rx.ci] !== rx || S.signals[ry.ci] !== ry) return null;
     const last = rows[rows.length - 1][0];
     const first = range ? Math.max(rows[0][0], range.start) : rows[0][0];
     const end = range ? Math.min(last, range.end) : last;
@@ -10059,9 +10859,10 @@
     adoptExpectedMcu();
     const mcuId = resolveMcuId(S.mcu.expected);
     if (mcuId) selectMcu(mcuId);
-    const cfg = data.config && (Array.isArray(data.config.rows) || Array.isArray(data.config.signals))
+    let cfg = data.config && (Array.isArray(data.config.rows) || Array.isArray(data.config.signals))
       ? Object.assign({}, data.config, { machine: S.profiles.active })
       : {};
+    cfg = filterSnapshotForMachine(cfg, S.profiles.active);
     ensureMachineProjects();
     const p = readProjects();
     let name = findProjectByMachine(S.profiles.active);
