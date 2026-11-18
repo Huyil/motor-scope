@@ -4,6 +4,10 @@
 > 对象：`scope_server.py`（6006 行）/ `web/app.js`（11071 行）
 > 一句话：**两份只追加的日志**——配置日志 **Pipeline** 与样本日志 **SampleStore**；
 > **Runtime** 是 Pipeline 编译出的类型化数据流；波形、录制、回放都是样本日志的投影。
+>
+> **实现进度（2026-11-19）**：P1 只读切片已落地——`pipeline/`（model / history / compile / adapter / api）、
+> `GET /api/pipeline`、顶栏「链路」只读抽屉；采样与波形渲染未改。硬件测试只允许 H7-TOOL，
+> 入口是 `tests/hw_guard.py`（默认跳过，其他探针强制跳过）。
 
 ![信号链](pipeline-ui-overview.png)
 
@@ -203,7 +207,7 @@ POST /api/pipeline/undo  {"seq": 41, "actor": "tab-A"}
 | 引用的 profile / device / signal / filter 存在 | error |
 | 端口类型匹配（Signal 要 mem，Filter/Wave 要 num） | error |
 | Filter 依赖无环 | error |
-| 同一探针 serial 只被一个 enabled Device 占用 | error |
+| 同一探针 serial 被两个 enabled `openocd` Device 使用 | warning（P2 连接态明确后升级 error） |
 | 地址对齐、size ∈ {1,2,4}、位域范围 | error |
 | Write 地址在 RAM/SFR 允许区间 | error |
 | 符号在 Profile 里存在 | warning（允许 unresolved） |
@@ -465,7 +469,8 @@ Wave/UI → Write → 写队列（每设备一条）→ Runtime reader（同一�
 
 ### 7.5 探针占用
 
-`compile()` 计算 `claims: serial → dev_*`；`append` 校验阶段直接拒绝重复占用：
+`compile()` 计算 `claims: serial → dev_*`。当前快照不知道“此刻谁连着”，所以重复占用先记
+`probe_shared` warning，不阻断 Runtime；P2 由连接态接管后升级为 error。`sim` / `attach` 不占用探针。
 
 ```json
 {"ok": false, "code": "invalid",
@@ -624,6 +629,20 @@ x = (t - window_start) / window_ms * canvas_width
 
 > 可交互验证：[`render-200hz-demo.html`](render-200hz-demo.html)（200 Hz + 抖动 + 1.2 s 断点 + 15 Hz 慢源；
 > 切换 200/100/50/20 Hz，窗口宽度始终 20 s）。
+
+---
+
+### 10.5 硬件测试边界
+
+自动化测试默认不碰硬件；需要上板时**只允许 H7-TOOL**：
+
+```bash
+MOTORSCOPE_HW=1 MOTORSCOPE_PROBE=h7tool python -m unittest discover -s tests -p 'test_hw_*.py' -v
+```
+
+`tests/hw_guard.require_h7tool()` 会跳过未设置 `MOTORSCOPE_HW=1` 的用例，也会跳过
+WCH-LinkE / J-Link / ST-Link / 通用 CMSIS-DAP——这些探针没有经过这块电机板的安全验证。
+本里程碑（P1）全部是纯单元测试，没有连接任何调试器。
 
 ---
 

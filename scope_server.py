@@ -50,6 +50,7 @@ import profiles
 import screenshot
 import usb_devices
 import wave_groups
+from pipeline import api as pipeline_api
 from record_cache import RecordCache
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -2737,6 +2738,8 @@ class App:
         # 多源工作区：不存在时自动从当前机型 + sampler.json 迁移。
         self.manager = SourceManager(self)
         self.manager.initialize()
+        # Pipeline v5：默认只读快照；事件日志在 P2 才接线，避免改变现有行为。
+        self.pipeline_history = None
 
     # ---- 机型工程 ----
     # ---- 分享链接：保存一份前端快照，GET 时原样返回 ----
@@ -4161,6 +4164,14 @@ class App:
                     return None
         return None
 
+    def pipeline_payload(self) -> Dict[str, Any]:
+        """GET /api/pipeline：只读的 Pipeline 文档 + Runtime 摘要。"""
+        return pipeline_api.pipeline_payload(self)
+
+    def pipeline_history_payload(self, since: int = 0,
+                                 limit: int = 200) -> Dict[str, Any]:
+        return pipeline_api.pipeline_history_payload(self, since=since, limit=limit)
+
     def config_payload(self) -> Dict[str, Any]:
         """只读配置：扁平 signals + 每源状态，兼容旧 signals/rate。"""
         with self.sampler._lock:
@@ -5303,6 +5314,16 @@ class Handler(BaseHTTPRequestHandler):
                 qs = parse_qs(urlparse(self.path).query)
                 model = (qs.get("model") or [""])[0]
                 return self._json(self.app.load_reginfo(model))
+            if path == "/api/pipeline":
+                return self._json(self.app.pipeline_payload())
+            if path == "/api/pipeline/history":
+                qs = parse_qs(urlparse(self.path).query)
+                try:
+                    since = int((qs.get("since") or ["0"])[0] or 0)
+                    limit = int((qs.get("limit") or ["200"])[0] or 200)
+                except (TypeError, ValueError):
+                    return self._json({"ok": False, "error": "since/limit 必须是整数"}, 400)
+                return self._json(self.app.pipeline_history_payload(since, limit))
             if path == "/api/config":
                 return self._json(self.app.config_payload())
             if path == "/api/wave/groups":

@@ -649,6 +649,44 @@ curl -s -X POST $BASE/api/wave/groups/rename \
 curl -s $BASE/api/wave/groups
 ```
 
+### 5.7 Pipeline 只读预览（Pipeline v5）
+
+P1 新增两个只读接口，用于新“信号链”页和迁移期的影子对比。**不改变采样行为，也不写任何配置。**
+
+```bash
+curl -s http://127.0.0.1:8765/api/pipeline
+curl -s 'http://127.0.0.1:8765/api/pipeline/history?since=0&limit=200'
+```
+
+`GET /api/pipeline` 返回：
+
+```json
+{
+  "ok": true,
+  "mode": "live",
+  "seq": 0,
+  "state": {
+    "devices": {"dev_mcu1": {"id": "dev_mcu1", "driver": "openocd", "connection": {}, "profile": "CW32L011"}},
+    "signals": {"sig_mcu1_motor_rpm": {"id": "sig_mcu1_motor_rpm", "device": "dev_mcu1", "addr": 536871076, "rate": 200}},
+    "filters": {}, "waves": {}, "writes": {}, "profiles": {}, "settings": {}
+  },
+  "runtime": {
+    "valid": true,
+    "readers": [{"device": "dev_mcu1", "rate": 200, "signals": ["sig_mcu1_motor_rpm"], "regions": [{"addr": 536871076, "words": 1}]}],
+    "ports": [], "edges": [],
+    "errors": [], "warnings": []
+  },
+  "summary": {"device": {"total": 1}, "signal": {"total": 1, "bound": 1, "unresolved": 0}}
+}
+```
+
+- `mode:"live"` 表示从当前 `SourceManager` 只读推导；P2 接通事件日志后变为 `mode:"log"`，`seq` 才有意义；
+- `runtime.readers` 是按 `(device, rate)` 合并后的读计划；`regions[].words` 是 4 字节字数；
+- `runtime.errors` 阻断 `valid`，`warnings` 只提示。常见 warning：`unresolved`（符号丢失）、
+  `probe_shared`（两台 enabled 的 openocd 用了同一颗探针；P2 连接态明确后升级为 error）；
+- `GET /api/pipeline/history` 在 `live` 模式返回空数组，`log` 模式返回最近事件（含 `prev`）；
+- 当前没有 `POST /api/pipeline/append` 路由；写入要等 P2 的显式开关。
+
 ## 6. Agent 轮询模板
 
 ```text
