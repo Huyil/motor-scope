@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>MotorScope · 200 Hz 渲染验证</title>
+<style>
+  :root {
+    --bg:#060a12; --panel:#0d1626; --panel2:#101c30; --line:#1b2a44; --line2:#243753;
+    --text:#dbe7f5; --muted:#7f93ad; --muted2:#5c7089;
+    --cyan:#22d3ee; --amber:#f59e0b; --red:#fb4d67; --green:#34d399; --violet:#a78bfa;
+    --mono:"JetBrains Mono","Cascadia Code",Consolas,"Noto Sans Mono CJK SC",monospace;
+    --sans:"Inter","Segoe UI","PingFang SC","Noto Sans CJK SC","Microsoft YaHei",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0;color:var(--text);font-family:var(--sans);font-size:13px;overflow:hidden;
+    background:radial-gradient(1000px 600px at 15% -10%,rgba(34,211,238,.09),transparent 60%),var(--bg);
+  }
+  header{
+    height:54px;display:flex;align-items:center;gap:16px;padding:0 20px;
+    border-bottom:1px solid var(--line);background:rgba(8,13,23,.78);
+  }
+  .brand{display:flex;align-items:center;gap:8px;font-weight:600}
+  .brand i{width:8px;height:8px;border-radius:50%;background:var(--cyan);box-shadow:0 0 12px rgba(34,211,238,.8)}
+  .brand span{font-family:var(--mono);font-size:10px;color:var(--muted2);letter-spacing:.12em}
+  .sub{color:var(--muted);font-size:11.5px}
+  .ctrls{margin-left:auto;display:flex;gap:7px;align-items:center}
+  button,select{
+    font:inherit;color:var(--muted);background:transparent;border:1px solid var(--line2);
+    border-radius:7px;padding:4px 9px;font-size:11.5px;cursor:pointer;
+  }
+  button:hover,select:hover{color:var(--text);border-color:#33507a}
+  button.on{color:var(--cyan);border-color:rgba(34,211,238,.45);background:rgba(34,211,238,.08)}
+  select{padding:4px 6px}
+  main{height:calc(100% - 54px);display:flex;flex-direction:column;padding:14px 18px 10px;gap:10px;min-height:0}
+  .hud{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .chip{
+    display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;
+    font-size:11px;color:#a9bdd6;background:rgba(255,255,255,.025);border:1px solid var(--line);
+  }
+  .chip b{font-family:var(--mono);color:#d6e5f4;font-weight:500}
+  .chip.warn{color:var(--amber);border-color:rgba(245,158,11,.28);background:rgba(245,158,11,.06)}
+  .chip.err{color:var(--red);border-color:rgba(251,77,103,.3);background:rgba(251,77,103,.07)}
+  .stage{flex:1 1 auto;min-height:0;border:1px solid var(--line);border-radius:10px;background:linear-gradient(180deg,rgba(16,28,48,.55),rgba(11,19,33,.55));overflow:hidden;position:relative}
+  canvas{display:block;width:100%;height:100%}
+  .note{color:var(--muted2);font-size:10.5px;font-family:var(--mono);display:flex;gap:14px;flex-wrap:wrap}
+  .note b{color:#9fd8e8;font-weight:500}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><i></i>MotorScope <span>RENDER 200Hz</span></div>
+  <div class="sub">固定 20 s 窗口 · 时间映射 · 每像素 min/max · 断点断线</div>
+  <div class="ctrls">
+    <select id="rate">
+      <option value="200">200 Hz</option>
+      <option value="100">100 Hz</option>
+      <option value="50">50 Hz</option>
+      <option value="20">20 Hz</option>
+    </select>
+    <button id="jitter" class="on">抖动</button>
+    <button id="dropout" class="on">断点</button>
+    <button id="pause">暂停</button>
+  </div>
+</header>
+<main>
+  <div class="hud">
+    <span class="chip">实际速率 <b id="hRate">--</b> Hz</span>
+    <span class="chip">窗口内 <b id="hPoints">--</b> 点</span>
+    <span class="chip warn" id="hGap">断点 <b>0</b></span>
+    <span class="chip">窗口 <b>20.0</b> s · 宽度 <b id="hWidth">--</b> px</span>
+    <span class="chip">x = (t − start) / 20 s × 宽度</span>
+  </div>
+  <div class="stage"><canvas id="cv"></canvas></div>
+  <div class="note">
+    <span><b>fast</b> 200 Hz 连续</span>
+    <span><b>gap</b> 200 Hz，每 6 s 断 1.2 s</span>
+    <span><b>slow</b> 15 Hz，保持上一点</span>
+    <span>断线阈值 = 3 × 中位采样间隔</span>
+    <span>右边界用显示时钟，不用最后一个样本</span>
+  </div>
+</main>
+<script>
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const DPR = Math.min(2, window.devicePixelRatio || 1);
+
+const S = {
+  now: 20000,            // 模拟时间 ms；预热 20 s，打开就能看到完整窗口
+  lastFrame: 0,
+  paused: false,
+  jitter: true,
+  dropout: true,
+  rate: 200,
+  windowMs: 20000,
+  channels: [
+    { id:'fast', name:'fast', unit:'counts', color:'#22d3ee', rate:200, hold:false, samples:[], nextT:null, gaps:[], lastRateT:0, rateN:0, rateActual:0 },
+    { id:'gap',  name:'gap',  unit:'counts', color:'#a78bfa', rate:200, hold:false, samples:[], nextT:null, gaps:[], lastRateT:0, rateN:0, rateActual:0 },
+    { id:'slow', name:'slow', unit:'°C',     color:'#f59e0b', rate:15,  hold:true,  samples:[], nextT:null, gaps:[], lastRateT:0, rateN:0, rateActual:0 },
+  ],
+  drawMs: 0,
+};
+
+function valueOf(ch, t) {
+  if (ch.id === 'fast') return 50*Math.sin(t/300) + 8*Math.sin(t/37) + (Math.random()-0.5)*4;
+  if (ch.id === 'gap') {
+    const s = Math.sin(t/800) >= 0 ? 1 : -1;
+    return 30*s + (Math.random()-0.5)*3;
+  }
+  return 20 + 10*Math.sin(t/2000) + (Math.random()-0.5)*0.6;
+}
+
+function inDropout(t) {
+  // 每 6 s 断 1.2 s：5.0–6.2、11.0–12.2、17.0–18.2 …
+  const m = t % 6000;
+  return m >= 5000 && m < 6200;
+}
+
+function simStep(ch, t) {
+  if (ch.id === 'gap' && S.dropout && inDropout(t)) {
+    const last = ch.gaps[ch.gaps.length-1];
+    if (!last || t - last.end > 50) ch.gaps.push({start:t, end:t+1});
+    else last.end = t+1;
+    return;
+  }
+  ch.samples.push({t, v:valueOf(ch, t)});
+  ch.rateN++;
+}
+
+function advance(toT) {
+  for (const ch of S.channels) {
+    ch.rate = ch.id === 'slow' ? 15 : S.rate;
+    const period = 1000 / ch.rate;
+    if (ch.nextT == null) ch.nextT = 0;
+    while (ch.nextT <= toT) {
+      simStep(ch, ch.nextT);
+      const j = S.jitter ? (0.55 + Math.random()*0.9) : 1;
+      ch.nextT += Math.max(1, period * j);
+    }
+    // 只保留窗口 + 10 s
+    const keepFrom = toT - S.windowMs - 10000;
+    let cut = 0;
+    while (cut < ch.samples.length && ch.samples[cut].t < keepFrom) cut++;
+    if (cut > 2048) ch.samples.splice(0, cut);
+    if (ch.gaps.length > 40) ch.gaps.splice(0, ch.gaps.length - 40);
+  }
+}
+
+function medianDt(ch) {
+  const a = ch.samples;
+  const n = Math.min(80, a.length-1);
+  if (n <= 2) return 1000/ch.rate;
+  const ds = [];
+  for (let i=a.length-n; i<a.length; i++) ds.push(a[i].t - a[i-1].t);
+  ds.sort((x,y)=>x-y);
+  return ds[ds.length>>1];
+}
+
+function lowerBound(a, t) {
+  let lo=0, hi=a.length;
+  while (lo<hi) { const mid=(lo+hi)>>1; if (a[mid].t < t) lo=mid+1; else hi=mid; }
+  return lo;
+}
+
+function resize() {
+  const r = cv.getBoundingClientRect();
+  cv.width = Math.max(1, Math.round(r.width * DPR));
+  cv.height = Math.max(1, Math.round(r.height * DPR));
+}
+
+function draw() {
+  const t0 = performance.now();
+  const W = cv.width / DPR, H = cv.height / DPR;
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  ctx.clearRect(0,0,W,H);
+
+  const pad = { l:58, r:18, t:10, b:26 };
+  const pw = Math.max(10, W - pad.l - pad.r);
+  const ph = Math.max(10, H - pad.t - pad.b);
+  const start = S.now - S.windowMs, end = S.now;
+  const X = (t) => pad.l + ((t - start) / S.windowMs) * pw;
+
+  // 背景网格
+  const panes = S.channels;
+  const gap = 5;
+  const each = Math.max(20, (ph - gap*(panes.length-1)) / panes.length);
+  const xTicks = 5;
+  ctx.font = '9.5px ' + getComputedStyle(document.body).getPropertyValue('--mono');
+  for (let i=0;i<=xTicks;i++) {
+    const x = Math.round(pad.l + pw*i/xTicks)+0.5;
+    ctx.strokeStyle = i===xTicks ? 'rgba(36,55,83,.9)' : 'rgba(27,42,68,.55)';
+    ctx.beginPath(); ctx.moveTo(x,pad.t); ctx.lineTo(x,pad.t+ph); ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(127,147,173,.8)';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  for (let i=0;i<=xTicks;i++) {
+    const x = pad.l + pw*i/xTicks;
+    const rel = -S.windowMs + S.windowMs*i/xTicks;
+    ctx.fillText((rel/1000).toFixed(0)+'s', x, pad.t+ph+7);
+  }
+
+  let totalPoints = 0;
+  let gapCount = 0;
+
+  panes.forEach((ch, pi) => {
+    const top = pad.t + pi*(each+gap);
+    const h = each;
+    const Y0 = top + h;
+    const a = ch.samples;
+    let i0 = lowerBound(a, start), i1 = lowerBound(a, end);
+    if (i1 < i0) i1 = i0;
+
+    // 可见范围（用像素桶的 min/max，同时统计点数）
+    let mn = Infinity, mx = -Infinity;
+    for (let i=i0;i<i1;i++) { const v=a[i].v; if (v<mn) mn=v; if (v>mx) mx=v; }
+    if (!isFinite(mn)) { mn = 0; mx = 1; }
+    const mid = (mx+mn)/2, span0 = Math.max(2, Math.abs(mid)*0.10);
+    if (mx-mn < span0) { mn = mid-span0/2; mx = mid+span0/2; }
+    const padV = (mx-mn)*0.10; mn-=padV; mx+=padV;
+    const Y = (v) => Y0 - ((v-mn)/Math.max(1e-9,mx-mn))*h;
+
+    // 断点分段：相邻样本超过 3× 中位间隔就断
+    const gapMs = Math.max(35, medianDt(ch)*3);
+    const segs = [];
+    let cur = [];
+    let prevT = null;
+    for (let i=i0;i<i1;i++) {
+      const s = a[i];
+      if (prevT !== null && s.t - prevT > gapMs) {
+        if (cur.length) segs.push(cur);
+        cur = [];
+      }
+      cur.push(s);
+      prevT = s.t;
+    }
+    if (cur.length) segs.push(cur);
+
+    // 每像素列 min/max 抽稀（按时间桶，不按点数）
+    const bucketMs = S.windowMs / Math.max(1, Math.round(pw));
+    const outSegs = [];
+    let drawn = 0;
+    for (const seg of segs) {
+      if (seg.length === 1) {
+        outSegs.push([{x:X(seg[0].t), y:Y(seg[0].v)}]);
+        drawn++;
+        continue;
+      }
+      const bins = new Map();
+      for (const s of seg) {
+        const k = Math.floor((s.t - start) / bucketMs);
+        let b = bins.get(k);
+        if (!b) { b = {min:s, max:s, t:s.t}; bins.set(k,b); }
+        else {
+          if (s.v < b.min.v) b.min = s;
+          if (s.v > b.max.v) b.max = s;
+          b.t = s.t;
+        }
+      }
+      const keys = Array.from(bins.keys()).sort((x,y)=>x-y);
+      const pts = [];
+      for (const k of keys) {
+        const b = bins.get(k);
+        if (b.min === b.max) pts.push({x:X(b.t), y:Y(b.min.v)});
+        else if (b.min.t <= b.max.t) { pts.push({x:X(b.min.t),y:Y(b.min.v)}); pts.push({x:X(b.max.t),y:Y(b.max.v)}); }
+        else { pts.push({x:X(b.max.t),y:Y(b.max.v)}); pts.push({x:X(b.min.t),y:Y(b.min.v)}); }
+        drawn += 2;
+      }
+      outSegs.push(pts);
+    }
+
+    // 允许的地址带
+    ctx.fillStyle = 'rgba(9,15,27,.45)';
+    ctx.fillRect(pad.l, top, pw, h);
+
+    // 断点红带
+    for (const g of ch.gaps) {
+      const gs = Math.max(start, g.start), ge = Math.min(end, g.end);
+      if (ge <= gs) continue;
+      gapCount++;
+      const x1 = X(gs), x2 = X(ge);
+      ctx.fillStyle = 'rgba(251,77,103,.055)';
+      ctx.fillRect(x1, top, Math.max(1,x2-x1), h);
+      ctx.strokeStyle = 'rgba(251,77,103,.18)';
+      ctx.setLineDash([2,3]);
+      ctx.beginPath(); ctx.moveTo(x1,top); ctx.lineTo(x1,top+h); ctx.stroke();
+      ctx.setLineDash([]);
+      if (x2 - x1 > 34) {
+        ctx.fillStyle = 'rgba(251,77,103,.7)';
+        ctx.font = '8.5px ' + getComputedStyle(document.body).getPropertyValue('--mono');
+        ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+        ctx.fillText('gap', (x1+x2)/2, top+h-6);
+        ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+      }
+    }
+
+    // 波形
+    ctx.strokeStyle = ch.color;
+    ctx.lineWidth = 1.4;
+    ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    for (const pts of outSegs) {
+      if (!pts.length) continue;
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      if (ch.hold) {
+        for (let i=1;i<pts.length;i++) {
+          ctx.lineTo(pts[i].x, pts[i-1].y);
+          ctx.lineTo(pts[i].x, pts[i].y);
+        }
+      } else {
+        for (let i=1;i<pts.length;i++) ctx.lineTo(pts[i].x, pts[i].y);
+      }
+      ctx.stroke();
+    }
+
+    // 陈旧/保持标记
+    const last = a[a.length-1];
+    const age = last ? S.now - last.t : 0;
+    const stale = ch.hold && age > 3*(1000/ch.rate);
+    if (stale && last) {
+      const x = X(last.t), y = Y(last.v);
+      ctx.fillStyle = 'rgba(245,158,11,.9)';
+      ctx.beginPath(); ctx.arc(x, y, 2.4, 0, Math.PI*2); ctx.fill();
+    }
+
+    // 标题与当前值
+    ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+    ctx.font = '10.5px ' + getComputedStyle(document.body).getPropertyValue('--mono');
+    ctx.fillStyle = 'rgba(219,231,245,.92)';
+    ctx.fillText(`${ch.id}  ${ch.rate} Hz`, pad.l + 8, top + 7);
+    ctx.fillStyle = ch.color;
+    const lastV = last ? last.v : NaN;
+    ctx.fillText(Number.isFinite(lastV) ? lastV.toFixed(1) + ' ' + ch.unit : '--', pad.l + 8, top + 21);
+    if (stale) {
+      ctx.fillStyle = 'rgba(245,158,11,.9)';
+      ctx.fillText('stale ' + (age/1000).toFixed(1) + 's', pad.l + 8, top + 35);
+      ctx.fillStyle = 'rgba(245,158,11,.22)';
+      ctx.fillRect(pad.l + pw - 74, top + 6, 66, 15);
+    }
+
+    // 右侧 Y 轴
+    ctx.strokeStyle = 'rgba(27,42,68,.8)';
+    ctx.beginPath(); ctx.moveTo(pad.l+pw+0.5, top); ctx.lineTo(pad.l+pw+0.5, top+h); ctx.stroke();
+    ctx.fillStyle = 'rgba(127,147,173,.7)';
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    ctx.font = '8.5px ' + getComputedStyle(document.body).getPropertyValue('--mono');
+    ctx.fillText(mx.toFixed(1), pad.l+pw+5, top+9);
+    ctx.fillText(mn.toFixed(1), pad.l+pw+5, top+h-9);
+
+    totalPoints += i1-i0;
+  });
+
+  S.drawMs = performance.now() - t0;
+
+  // 刷新 HUD（每 4 帧一次，避免 DOM 抖动）
+  if (!S._hudAt || S.now - S._hudAt > 120) {
+    S._hudAt = S.now;
+    const fast = S.channels[0];
+    let rate = 0;
+    for (let i=fast.samples.length-1;i>=0 && fast.samples[i].t >= S.now-1000;i--) rate++;
+    document.getElementById('hRate').textContent = rate.toFixed(1);
+    document.getElementById('hPoints').textContent = totalPoints;
+    document.getElementById('hGap').innerHTML = '断点 <b>' + gapCount + '</b>';
+    document.getElementById('hWidth').textContent = Math.round(pw);
+  }
+}
+
+function frame(ts) {
+  const dt = S.lastFrame ? Math.min(50, ts - S.lastFrame) : 0;
+  S.lastFrame = ts;
+  if (!S.paused) {
+    S.now += dt;
+    advance(S.now);
+  }
+  draw();
+  requestAnimationFrame(frame);
+}
+
+function reset() {
+  S.now = 20000;
+  for (const ch of S.channels) {
+    ch.samples = []; ch.gaps = []; ch.nextT = null; ch.rateN = 0; ch.rateActual = 0; ch.lastRateT = 0;
+  }
+  advance(S.now);
+}
+
+document.getElementById('rate').onchange = (e) => { S.rate = Number(e.target.value); };
+document.getElementById('jitter').onclick = (e) => { S.jitter = !S.jitter; e.target.classList.toggle('on', S.jitter); };
+document.getElementById('dropout').onclick = (e) => { S.dropout = !S.dropout; e.target.classList.toggle('on', S.dropout); if (!S.dropout) for (const ch of S.channels) ch.gaps=[]; };
+document.getElementById('pause').onclick = (e) => { S.paused = !S.paused; e.target.classList.toggle('on', S.paused); e.target.textContent = S.paused ? '继续' : '暂停'; };
+
+// 实际速率：每秒统计一次（用样本数 / 墙钟，不改变波形）
+setInterval(() => {
+  for (const ch of S.channels) {
+    const t = performance.now();
+    if (!ch.lastRateT) { ch.lastRateT = t; ch.rateN = 0; continue; }
+    const dt = (t - ch.lastRateT)/1000;
+    if (dt > 0.8) {
+      ch.rateActual = ch.rateN/dt;
+      ch.rateN = 0; ch.lastRateT = t;
+    }
+  }
+}, 250);
+
+window.addEventListener('resize', () => { resize(); });
+resize();
+reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

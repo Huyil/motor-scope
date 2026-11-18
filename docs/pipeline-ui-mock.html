@@ -1,0 +1,801 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>MotorScope · 输入链路（设计稿）</title>
+<style>
+  :root {
+    --bg: #060a12; --bg2: #0a1120; --panel: #0d1626; --panel2: #101c30;
+    --line: #1b2a44; --line2: #243753;
+    --text: #dbe7f5; --muted: #7f93ad; --muted2: #5c7089;
+    --cyan: #22d3ee; --amber: #f59e0b; --red: #fb4d67;
+    --green: #34d399; --violet: #a78bfa; --pink: #f472b6; --blue: #60a5fa;
+    --mono: "JetBrains Mono", "Cascadia Code", Consolas, "Noto Sans Mono CJK SC", monospace;
+    --sans: "Inter", "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; overflow: hidden; color: var(--text); font-family: var(--sans); font-size: 13px;
+    background:
+      radial-gradient(1100px 600px at 16% -12%, rgba(34,211,238,.10), transparent 60%),
+      radial-gradient(900px 520px at 96% -4%, rgba(167,139,250,.07), transparent 55%),
+      var(--bg);
+  }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  b, strong { font-weight: 600; }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .muted { color: var(--muted); }
+  .dim { color: var(--muted2); }
+  .small { font-size: 11.5px; }
+
+  /* ---------- topbar ---------- */
+  .top {
+    height: 54px; display: flex; align-items: center; gap: 26px; padding: 0 22px;
+    border-bottom: 1px solid var(--line); background: rgba(8,13,23,.78);
+    backdrop-filter: blur(8px); position: relative; z-index: 20;
+  }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; letter-spacing: .02em; }
+  .brand i {
+    width: 9px; height: 9px; border-radius: 50%; background: var(--cyan);
+    box-shadow: 0 0 12px rgba(34,211,238,.85);
+  }
+  .brand span { font-size: 10px; letter-spacing: .18em; color: var(--muted2); font-weight: 500; }
+  .nav { display: flex; gap: 4px; margin-left: 6px; }
+  .nav a {
+    color: var(--muted); text-decoration: none; padding: 6px 11px; border-radius: 7px; font-size: 12.5px;
+  }
+  .nav a:hover { color: var(--text); background: rgba(255,255,255,.03); }
+  .nav a.on { color: var(--cyan); background: rgba(34,211,238,.08); }
+  .topmeta { margin-left: auto; display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); }
+  .rev {
+    font-family: var(--mono); font-size: 11px; padding: 3px 8px; border-radius: 6px;
+    border: 1px solid rgba(34,211,238,.25); color: #9fd8e8; background: rgba(34,211,238,.06);
+  }
+  .stat-ok { color: var(--green); display: inline-flex; align-items: center; gap: 5px; }
+  .stat-ok::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .ghost {
+    background: transparent; border: 1px solid var(--line2); color: var(--muted);
+    padding: 4px 9px; border-radius: 7px; font-size: 11.5px;
+  }
+  .ghost:hover { color: var(--text); border-color: #33507a; }
+
+  /* ---------- layout ---------- */
+  main { display: flex; height: calc(100% - 54px); min-height: 0; transition: margin-top .18s ease, height .18s ease; }
+  body.conflicted main { margin-top: 58px; height: calc(100% - 112px); }
+  .page { flex: 1 1 auto; min-width: 0; overflow-y: auto; padding: 26px 30px 40px; }
+  .page::-webkit-scrollbar { width: 9px; }
+  .page::-webkit-scrollbar-thumb { background: #1a2b45; border-radius: 8px; border: 2px solid var(--bg); }
+
+  .head { max-width: 1040px; margin: 0 auto 20px; }
+  .head h1 { margin: 0 0 7px; font-size: 19px; font-weight: 600; letter-spacing: .01em; }
+  .head p { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.7; }
+  .head .hint {
+    display: inline-flex; align-items: center; gap: 6px; margin-top: 12px; padding: 5px 10px;
+    border: 1px dashed rgba(34,211,238,.3); border-radius: 7px; color: #8fc9d8; font-size: 11.5px;
+    background: rgba(34,211,238,.04);
+  }
+  .head .hint b { color: var(--cyan); font-weight: 600; }
+
+  .chain { position: relative; max-width: 1040px; margin: 0 auto; }
+  .chain::before {
+    content: ""; position: absolute; left: 31px; top: 30px; bottom: 34px; width: 1px;
+    background: linear-gradient(180deg, rgba(34,211,238,.35), rgba(36,55,83,.65) 18%, rgba(36,55,83,.65) 82%, rgba(167,139,250,.25));
+  }
+  .row {
+    position: relative; display: flex; align-items: flex-start; gap: 14px; padding: 14px 14px 14px 60px;
+    background: linear-gradient(180deg, rgba(16,28,48,.72), rgba(13,22,38,.72));
+    border: 1px solid var(--line); border-radius: 11px; margin-bottom: 9px;
+    transition: border-color .14s ease, background .14s ease, transform .14s ease;
+  }
+  .row:hover { border-color: var(--line2); background: linear-gradient(180deg, rgba(18,32,54,.9), rgba(13,22,38,.9)); }
+  .row.active { border-color: rgba(34,211,238,.5); box-shadow: 0 0 0 1px rgba(34,211,238,.12), 0 8px 24px rgba(0,0,0,.25); }
+  .num {
+    position: absolute; left: 18px; top: 15px; width: 27px; height: 27px; border-radius: 50%;
+    display: grid; place-items: center; font-family: var(--mono); font-size: 11px; color: var(--muted);
+    background: #0a1322; border: 1px solid var(--line2); z-index: 1;
+  }
+  .row:hover .num, .row.active .num { color: var(--cyan); border-color: rgba(34,211,238,.45); }
+  .row.done .num { color: #9fb6d0; }
+
+  .rbody { flex: 1 1 auto; min-width: 0; }
+  .rhead { display: flex; align-items: center; gap: 9px; }
+  .rtitle { font-size: 13.5px; font-weight: 600; letter-spacing: .01em; }
+  .rkind {
+    font-family: var(--mono); font-size: 10px; color: var(--muted2); padding: 1px 6px;
+    border: 1px solid var(--line); border-radius: 5px; background: rgba(255,255,255,.02);
+  }
+  .rsum { margin-top: 5px; color: #9fb3cb; font-size: 12px; line-height: 1.55; }
+  .rsum b { color: #cfe2f5; font-weight: 500; }
+  .rsum .sep { color: #33496a; margin: 0 7px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 2.5px 8px; border-radius: 999px;
+    font-size: 11px; color: #a9bdd6; background: rgba(255,255,255,.025); border: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  .chip i { width: 5px; height: 5px; border-radius: 50%; background: var(--muted2); }
+  .chip.c-cyan i { background: var(--cyan); box-shadow: 0 0 7px rgba(34,211,238,.7); }
+  .chip.c-violet i { background: var(--violet); box-shadow: 0 0 7px rgba(167,139,250,.6); }
+  .chip.c-amber i { background: var(--amber); }
+  .chip.c-red i { background: var(--red); }
+  .chip.c-dim { color: var(--muted2); }
+  .chip em { font-style: normal; color: var(--muted2); font-size: 10.5px; }
+
+  .rs { margin-left: auto; display: flex; align-items: center; gap: 10px; flex: 0 0 auto; padding-top: 1px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; padding: 2.5px 8px;
+    border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap;
+  }
+  .pill::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+  .pill.ok { color: var(--green); border-color: rgba(52,211,153,.28); background: rgba(52,211,153,.07); }
+  .pill.warn { color: var(--amber); border-color: rgba(245,158,11,.28); background: rgba(245,158,11,.07); }
+  .pill.err { color: var(--red); border-color: rgba(251,77,103,.3); background: rgba(251,77,103,.08); }
+  .pill.off { color: var(--muted2); }
+  .chev { color: var(--muted2); font-size: 17px; line-height: 1; padding: 2px 1px; transition: transform .14s ease, color .14s ease; }
+  .row:hover .chev { color: var(--cyan); transform: translateX(2px); }
+
+  .foot { max-width: 1040px; margin: 14px auto 0; display: flex; gap: 14px; align-items: center; color: var(--muted2); font-size: 11px; }
+  .foot .line { flex: 1; height: 1px; background: linear-gradient(90deg, var(--line), transparent); }
+
+  /* ---------- drawer ---------- */
+  .drawer {
+    flex: 0 0 0; width: 0; overflow: hidden; border-left: 1px solid transparent;
+    background: linear-gradient(180deg, #0b1424, #0a1120); transition: flex-basis .18s ease, width .18s ease;
+  }
+  .drawer.open { flex-basis: 470px; width: 470px; border-left-color: var(--line); }
+  .dinner { width: 470px; height: 100%; display: flex; flex-direction: column; }
+  .dhead { padding: 18px 20px 0; }
+  .dtop { display: flex; align-items: center; gap: 8px; }
+  .stage-tag {
+    font-family: var(--mono); font-size: 10px; letter-spacing: .08em; color: var(--cyan);
+    border: 1px solid rgba(34,211,238,.3); background: rgba(34,211,238,.07);
+    padding: 2px 7px; border-radius: 5px;
+  }
+  .dclose { margin-left: auto; background: transparent; border: 0; color: var(--muted2); font-size: 18px; line-height: 1; padding: 2px 4px; }
+  .dclose:hover { color: var(--text); }
+  .dhead h2 { margin: 10px 0 4px; font-size: 16px; font-weight: 600; }
+  .dhead .sub { color: var(--muted); font-size: 11.5px; line-height: 1.6; }
+  .dhead .sub b { color: #b7cbe2; font-weight: 500; }
+  .tabs { display: flex; gap: 2px; margin: 15px 20px 0; border-bottom: 1px solid var(--line); }
+  .tab {
+    background: transparent; border: 0; color: var(--muted); padding: 8px 11px 9px; font-size: 12px;
+    border-bottom: 2px solid transparent; margin-bottom: -1px;
+  }
+  .tab:hover { color: var(--text); }
+  .tab.on { color: var(--cyan); border-bottom-color: var(--cyan); }
+  .dbody { flex: 1 1 auto; overflow-y: auto; padding: 16px 20px 24px; }
+  .dbody::-webkit-scrollbar { width: 8px; }
+  .dbody::-webkit-scrollbar-thumb { background: #1a2b45; border-radius: 8px; }
+
+  .sec { margin-bottom: 18px; }
+  .sec > h3 {
+    margin: 0 0 9px; font-size: 10.5px; letter-spacing: .1em; color: var(--muted2); font-weight: 600;
+    text-transform: uppercase;
+  }
+  .card { border: 1px solid var(--line); border-radius: 10px; background: rgba(255,255,255,.015); overflow: hidden; }
+  .li { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-bottom: 1px solid rgba(27,42,68,.65); }
+  .li:last-child { border-bottom: 0; }
+  .li .dot { width: 7px; height: 7px; border-radius: 50%; margin-top: 4px; flex: 0 0 auto; }
+  .li .grow { flex: 1 1 auto; min-width: 0; }
+  .li .name { font-size: 12.5px; color: #d6e5f4; }
+  .li .name b { font-weight: 600; }
+  .li .meta { margin-top: 2px; font-family: var(--mono); font-size: 10.5px; color: var(--muted2); line-height: 1.6; word-break: break-all; }
+  .li .right { margin-left: auto; flex: 0 0 auto; padding-top: 1px; }
+  .dot.ok { background: var(--green); box-shadow: 0 0 7px rgba(52,211,153,.6); }
+  .dot.warn { background: var(--amber); box-shadow: 0 0 7px rgba(245,158,11,.55); }
+  .dot.err { background: var(--red); box-shadow: 0 0 7px rgba(251,77,103,.55); }
+  .dot.off { background: #3c4f69; }
+  .dot.cyan { background: var(--cyan); box-shadow: 0 0 7px rgba(34,211,238,.6); }
+  .dot.violet { background: var(--violet); box-shadow: 0 0 7px rgba(167,139,250,.55); }
+
+  .kv { display: grid; grid-template-columns: 96px 1fr; gap: 8px 12px; padding: 11px 12px; font-size: 12px; }
+  .kv dt { color: var(--muted2); font-size: 11.5px; }
+  .kv dd { margin: 0; color: #c6d8ea; font-family: var(--mono); font-size: 11px; line-height: 1.6; word-break: break-all; }
+  .kv dd.plain { font-family: var(--sans); font-size: 12px; }
+
+  .addbtn {
+    width: 100%; margin-top: 8px; padding: 8px; border-radius: 8px; border: 1px dashed var(--line2);
+    background: transparent; color: var(--muted); font-size: 12px;
+  }
+  .addbtn:hover { color: var(--cyan); border-color: rgba(34,211,238,.4); }
+
+  .warnbox {
+    border: 1px solid rgba(245,158,11,.28); background: rgba(245,158,11,.06); border-radius: 9px;
+    padding: 10px 12px; font-size: 11.5px; line-height: 1.65; color: #e8c88d; margin-bottom: 12px;
+  }
+  .warnbox b { color: var(--amber); }
+  .errbox {
+    border: 1px solid rgba(251,77,103,.28); background: rgba(251,77,103,.06); border-radius: 9px;
+    padding: 10px 12px; font-size: 11.5px; line-height: 1.65; color: #f0a9b5; margin-bottom: 12px;
+  }
+  .errbox b { color: var(--red); }
+
+  .jrn { font-family: var(--mono); font-size: 10.5px; color: var(--muted); line-height: 1.9; }
+  .jrn .r { color: var(--cyan); }
+  .jrn .who { color: #b9a6f5; }
+  .jrn .t { color: var(--muted2); }
+
+  .dfoot { border-top: 1px solid var(--line); padding: 12px 20px; display: flex; align-items: center; gap: 9px; background: rgba(8,13,23,.5); }
+  .dfoot .note { color: var(--muted2); font-size: 10.5px; margin-right: auto; line-height: 1.5; }
+  .btn-primary {
+    border: 1px solid rgba(34,211,238,.45); background: rgba(34,211,238,.12); color: #bdf0fa;
+    padding: 6px 14px; border-radius: 7px; font-size: 12px;
+  }
+  .btn-primary:hover { background: rgba(34,211,238,.2); }
+  .btn-ghost { border: 1px solid var(--line2); background: transparent; color: var(--muted); padding: 6px 12px; border-radius: 7px; font-size: 12px; }
+  .btn-ghost:hover { color: var(--text); }
+
+  /* ---------- conflict banner ---------- */
+  .conflict {
+    position: fixed; left: 0; right: 0; top: 54px; z-index: 60; height: 58px;
+    display: flex; align-items: center; gap: 12px; padding: 0 24px;
+    background: linear-gradient(90deg, rgba(56,20,29,.98), rgba(30,18,28,.98));
+    border-bottom: 1px solid rgba(251,77,103,.38); box-shadow: 0 14px 32px rgba(0,0,0,.38);
+    transform: translateY(-104%); opacity: 0; transition: transform .18s ease, opacity .18s ease;
+    pointer-events: none;
+  }
+  .conflict.show { transform: translateY(0); opacity: 1; pointer-events: auto; }
+  .conflict .ct { display: flex; align-items: center; gap: 9px; font-size: 12.5px; color: #f3b8c3; font-weight: 600; white-space: nowrap; }
+  .conflict .ct em { font-style: normal; font-family: var(--mono); font-size: 10px; color: var(--red); border: 1px solid rgba(251,77,103,.4); background: rgba(251,77,103,.08); padding: 1.5px 6px; border-radius: 4px; }
+  .conflict .cb { flex: 1 1 auto; min-width: 0; color: #b99aa4; font-size: 11.5px; line-height: 1.55;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .conflict .cb code { font-family: var(--mono); color: #e6c6ce; background: rgba(251,77,103,.1); padding: 0 4px; border-radius: 3px; }
+  .conflict .ca { display: flex; gap: 8px; flex: 0 0 auto; }
+  .conflict .ca button { font-size: 11.5px; padding: 5px 11px; }
+  .conflict .ca .x { color: var(--muted); }
+
+  .toast {
+    position: fixed; bottom: 20px; left: 50%; transform: translate(-50%, 8px); opacity: 0;
+    background: #101c30; border: 1px solid var(--line2); color: #cfe2f5; padding: 8px 14px;
+    border-radius: 8px; font-size: 12px; z-index: 70; transition: .16s ease; pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+  /* ---------- narrow screens: drawer overlays instead of squeezing the chain ---------- */
+  @media (max-width: 1200px) {
+    .drawer.open {
+      position: fixed; right: 0; top: 54px; bottom: 0; z-index: 50;
+      width: min(470px, 92vw); flex-basis: auto; border-left-color: var(--line);
+      box-shadow: -24px 0 48px rgba(0,0,0,.48);
+    }
+    .dinner { width: 100%; }
+  }
+  @media (max-width: 980px) {
+    .page { padding: 20px 18px 32px; }
+    .head h1 { font-size: 17px; }
+    .topmeta span:not(.rev):not(.stat-ok) { display: none; }
+    .nav a:nth-child(n+4) { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="brand"><i></i>MotorScope <span>PIPELINE</span></div>
+  <nav class="nav">
+    <a class="on" href="#">信号链</a>
+    <a href="#">波形</a>
+    <a href="#">信号</a>
+    <a href="#">录制</a>
+    <a href="#">文档</a>
+  </nav>
+  <div class="topmeta">
+    <span class="rev" title="Pipeline 事件序号">seq 42</span>
+    <span>3 设备 · 12 路信号</span>
+    <span class="stat-ok">无冲突</span>
+    <button class="ghost" id="conflictBtn">模拟并发冲突</button>
+  </div>
+</header>
+
+<main>
+  <section class="page">
+    <div class="head">
+      <h1>信号链</h1>
+      <p>信号链的 6 级视图：从设备输入到波形输出；点任意一行进入对应配置。<br>
+         每一行的摘要都由 Pipeline 当前状态计算，不存在“界面显示 A、实际配置 B”。</p>
+      <div class="hint">Pipeline = 只追加的配置日志 · Runtime = 编译后的只读数据流 · 所有修改走 <b>append(base_seq)</b></div>
+    </div>
+
+    <div class="chain" id="chain">
+
+      <div class="row" data-stage="device">
+        <span class="num">1</span>
+        <div class="rbody">
+          <div class="rhead"><span class="rtitle">设备输入</span><span class="rkind">device</span></div>
+          <div class="rsum"><b>2 台在线</b> / 1 台等待<span class="sep">·</span>3 个驱动<span class="sep">·</span>探针占用 2/2</div>
+          <div class="chips">
+            <span class="chip c-cyan"><i></i>主控 CW32 <em>openocd</em></span>
+            <span class="chip c-violet"><i></i>从机 N32G003 <em>openocd</em></span>
+            <span class="chip c-amber"><i></i>DS1054Z <em>attach · 等待</em></span>
+          </div>
+        </div>
+        <div class="rs"><span class="pill ok">2 在线</span><span class="chev">›</span></div>
+      </div>
+
+      <div class="row" data-stage="signal">
+        <span class="num">2</span>
+        <div class="rbody">
+          <div class="rhead"><span class="rtitle">信号接入</span><span class="rkind">signal</span></div>
+          <div class="rsum"><b>12 路信号</b>：9 已绑定<span class="sep">·</span>2 未绑定<span class="sep">·</span>1 已禁用<span class="sep">·</span>200 / 100 / 15 Hz</div>
+          <div class="chips">
+            <span class="chip c-cyan"><i></i>mcu1 <em>6 路</em></span>
+            <span class="chip c-violet"><i></i>mcu2 <em>3 路</em></span>
+            <span class="chip c-amber"><i></i>scope1 <em>3 路</em></span>
+            <span class="chip c-red"><i></i>未绑定 2</span>
+          </div>
+        </div>
+        <div class="rs"><span class="pill warn">2 待处理</span><span class="chev">›</span></div>
+      </div>
+
+      <div class="row" data-stage="filter">
+        <span class="num">3</span>
+        <div class="rbody">
+          <div class="rhead"><span class="rtitle">信号筛选</span><span class="rkind">filter</span></div>
+          <div class="rsum"><b>3 组标定</b><span class="sep">·</span>1 个平滑<span class="sep">·</span>2 个派生<span class="sep">·</span>1 条告警<span class="sep">·</span>全部为纯函数</div>
+          <div class="chips">
+            <span class="chip"><i></i>转速 × 0.1 <em>rpm</em></span>
+            <span class="chip"><i></i>iq_a EMA 20ms</span>
+            <span class="chip"><i></i>power = u × i</span>
+            <span class="chip c-red"><i></i>堵转 &gt; 12 A</span>
+          </div>
+        </div>
+        <div class="rs"><span class="pill ok">已编译</span><span class="chev">›</span></div>
+      </div>
+
+      <div class="row" data-stage="wave">
+        <span class="num">4</span>
+        <div class="rbody">
+          <div class="rhead"><span class="rtitle">波形输出</span><span class="rkind">wave</span></div>
+          <div class="rsum"><b>4 个 pane</b><span class="sep">·</span>表格 9 行<span class="sep">·</span>抽稀 1:4<span class="sep">·</span>1 路陈旧数据标灰</div>
+          <div class="chips">
+            <span class="chip c-cyan"><i></i>转速 / 电流</span>
+            <span class="chip c-violet"><i></i>母线电压</span>
+            <span class="chip c-amber"><i></i>温度</span>
+            <span class="chip c-dim"><i></i>scope CH1-4</span>
+          </div>
+        </div>
+        <div class="rs"><span class="pill ok">200 Hz</span><span class="chev">›</span></div>
+      </div>
+
+      <div class="row" data-stage="write">
+        <span class="num">5</span>
+        <div class="rbody">
+          <div class="rhead"><span class="rtitle">写入控制</span><span class="rkind">write</span></div>
+          <div class="rsum"><b>2 个写值</b><span class="sep">·</span>已锁定<span class="sep">·</span>最近写入 4.2s 前<span class="sep">·</span>目标设备显式绑定</div>
+          <div class="chips">
+            <span class="chip c-cyan"><i></i>target_speed → mcu1</span>
+            <span class="chip c-violet"><i></i>enable → mcu2</span>
+            <span class="chip c-red"><i></i>互锁：rpm &lt; 100</span>
+          </div>
+        </div>
+        <div class="rs"><span class="pill off">已锁定</span><span class="chev">›</span></div>
+      </div>
+
+      <div class="row" data-stage="record">
+        <span class="num">6</span>
+        <div class="rbody">
+          <div class="rhead"><span class="rtitle">录制与观测</span><span class="rkind">record</span></div>
+          <div class="rsum"><b>录制中</b><span class="sep">·</span>录制会话 <span class="mono">rec_20261118_2201</span><span class="sep">·</span>12.4 MB<span class="sep">·</span>0 丢块</div>
+          <div class="chips">
+            <span class="chip"><i></i>冻结快照 seq 42</span>
+            <span class="chip"><i></i>保留 24 份录制</span>
+            <span class="chip"><i></i>CSV 按信号导出</span>
+          </div>
+        </div>
+        <div class="rs"><span class="pill ok">录制中</span><span class="chev">›</span></div>
+      </div>
+
+    </div>
+
+    <div class="foot">
+      <span class="mono">runtime/pipeline.log.jsonl</span>
+      <span>seq 42 · 编译于 22:37:05 · 3 个设备 reader · 显示 60 fps</span>
+      <span class="line"></span>
+      <span>快捷键 <span class="mono">1‑6</span> 定位 · <span class="mono">Esc</span> 关闭</span>
+    </div>
+  </section>
+
+  <aside class="drawer" id="drawer">
+    <div class="dinner">
+      <div class="dhead">
+        <div class="dtop"><span class="stage-tag" id="dTag">STAGE 01</span><button class="dclose" id="dClose">×</button></div>
+        <h2 id="dTitle">设备输入</h2>
+        <div class="sub" id="dSub"></div>
+      </div>
+      <div class="tabs" id="dTabs">
+        <button class="tab on" data-tab="basic">基本</button>
+        <button class="tab" data-tab="advanced">高级</button>
+        <button class="tab" data-tab="diag">诊断</button>
+      </div>
+      <div class="dbody" id="dBody"></div>
+      <div class="dfoot">
+        <span class="note" id="dNote">修改以节点为单位提交<br>base_seq 42</span>
+        <button class="btn-ghost" id="dCancel">取消</button>
+        <button class="btn-primary" id="dSave">保存</button>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<div class="conflict" id="conflict">
+  <div class="ct"><em>409</em>配置冲突</div>
+  <div class="cb">
+    标签页 B 在 <code>22:41:07</code> 把 <code>dev_mcu2</code> 采样率 <code>100 → 50 Hz</code>；
+    你基于 <code>seq 41</code> 提交，服务端已是 <code>seq 42</code>。不同节点互不冲突，只有同节点同字段才走到这里。
+  </div>
+  <div class="ca">
+    <button class="btn-ghost x" id="conflictClose">先放着</button>
+    <button class="btn-ghost">采用服务端</button>
+    <button class="btn-primary">查看差异并重放</button>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const STAGES = {
+  device: {
+    tag: 'STAGE 01', title: '设备输入', kind: 'device · 3 个节点',
+    sub: '<b>2 在线 / 1 等待</b> · 探针占用 2/2 · 下游 12 个信号依赖这一级',
+    note: '修改只写 device 事件<br>base_seq 42',
+    basic: `
+      <div class="sec">
+        <h3>在线设备</h3>
+        <div class="card">
+          <div class="li"><span class="dot cyan"></span><div class="grow">
+            <div class="name"><b>主控 CW32</b> · dev_mcu1</div>
+            <div class="meta">openocd · cmsis-dap · S/N 0700…A31C<br>profile CW32L011 · target cw32l011.cfg · 200 Hz</div>
+          </div><span class="pill ok">在线</span></div>
+          <div class="li"><span class="dot violet"></span><div class="grow">
+            <div class="name"><b>从机 N32G003</b> · dev_mcu2</div>
+            <div class="meta">openocd · wch-linke · S/N 8C21…04F2<br>profile N32G003 · target n32g003.cfg · 100 Hz</div>
+          </div><span class="pill ok">在线</span></div>
+          <div class="li"><span class="dot warn"></span><div class="grow">
+            <div class="name"><b>DS1054Z</b> · dev_scope1</div>
+            <div class="meta">attach · tcp 127.0.0.1:6666<br>last block 18.4s 前 · 正在重连（第 3 次）</div>
+          </div><span class="pill warn">等待</span></div>
+        </div>
+        <button class="addbtn">+ 添加设备（驱动 schema 自动生成表单）</button>
+      </div>
+      <div class="sec">
+        <h3>本节点输出</h3>
+        <div class="kv card">
+          <dt>端口</dt><dd>device:mem / device:cmd</dd>
+          <dt>能力</dt><dd>read ✓ write ✓ reset ✓ SWO ✗</dd>
+          <dt>错误域</dt><dd>单设备失败 → 该设备 gap，不阻塞其它设备</dd>
+        </div>
+      </div>`,
+    advanced: `
+      <div class="sec"><h3>探针占用（append 时校验）</h3>
+        <div class="card">
+          <div class="li"><span class="dot cyan"></span><div class="grow"><div class="name">0700…A31C</div><div class="meta">dev_mcu1 · 独占</div></div><span class="pill ok">已认领</span></div>
+          <div class="li"><span class="dot violet"></span><div class="grow"><div class="name">8C21…04F2</div><div class="meta">dev_mcu2 · 独占</div></div><span class="pill ok">已认领</span></div>
+        </div>
+      </div>
+      <div class="sec"><h3>重连策略</h3>
+        <div class="kv card">
+          <dt>退避</dt><dd>1s → 2s → 5s → 10s（上限 30s）</dd>
+          <dt>首块</dt><dd>t_src 盖到达时刻，不重排全局时间轴</dd>
+          <dt>断开</dt><dd>保留节点与配置，只把状态置 waiting</dd>
+        </div>
+      </div>`,
+    diag: `
+      <div class="sec"><h3>健康</h3>
+        <div class="card">
+          <div class="li"><span class="dot cyan"></span><div class="grow"><div class="name">dev_mcu1</div><div class="meta">block age 3 ms · duty 0.61 · 0 次重连</div></div><span class="pill ok">正常</span></div>
+          <div class="li"><span class="dot violet"></span><div class="grow"><div class="name">dev_mcu2</div><div class="meta">block age 7 ms · duty 0.22 · 0 次重连</div></div><span class="pill ok">正常</span></div>
+          <div class="li"><span class="dot warn"></span><div class="grow"><div class="name">dev_scope1</div><div class="meta">connect ECONNREFUSED 127.0.0.1:6666 · 第 3 次重试</div></div><span class="pill warn">等待</span></div>
+        </div>
+      </div>
+      <div class="sec"><h3>最近变更（History）</h3>
+        <div class="card" style="padding:10px 12px"><div class="jrn">
+          <div><span class="r">seq 42</span> <span class="t">22:37:05</span> <span class="who">tab A</span> device.update dev_scope1.retry=3</div>
+          <div><span class="r">seq 40</span> <span class="t">22:31:44</span> <span class="who">api</span> device.add dev_mcu2</div>
+          <div><span class="r">seq 39</span> <span class="t">22:30:12</span> <span class="who">tab B</span> device.add dev_scope1</div>
+        </div></div>
+      </div>`
+  },
+  signal: {
+    tag: 'STAGE 02', title: '信号接入', kind: 'signal · 12 个节点',
+    sub: '<b>9 已绑定 / 2 未绑定 / 1 禁用</b> · 引用符号名 + 设备 id，不按名字猜',
+    note: '未绑定不会删除配置<br>只会变成红色待处理',
+    basic: `
+      <div class="errbox"><b>2 个信号未绑定</b>：固件重新编译后符号不见了。旧配置保留，重新选一个符号或手填地址即可。</div>
+      <div class="sec"><h3>mcu1 · 6 路</h3>
+        <div class="card">
+          <div class="li"><span class="dot cyan"></span><div class="grow"><div class="name">motor.rpm</div><div class="meta">0x2000_01A4 · u32 · 200 Hz · sig_rpm</div></div><span class="pill ok">已绑定</span></div>
+          <div class="li"><span class="dot cyan"></span><div class="grow"><div class="name">motor.iq_a</div><div class="meta">0x2000_01A8 · s16 · 200 Hz · sig_iqa</div></div><span class="pill ok">已绑定</span></div>
+          <div class="li"><span class="dot cyan"></span><div class="grow"><div class="name">bus.vdc</div><div class="meta">0x2000_01AC · u16 · 200 Hz · sig_vdc</div></div><span class="pill ok">已绑定</span></div>
+          <div class="li"><span class="dot err"></span><div class="grow"><div class="name">motor.speed_ref</div><div class="meta">符号缺失 · 上次地址 0x2000_01B0 · 200 Hz</div></div><span class="pill err">未绑定</span></div>
+        </div>
+      </div>
+      <div class="sec"><h3>mcu2 · 3 路</h3>
+        <div class="card">
+          <div class="li"><span class="dot violet"></span><div class="grow"><div class="name">n32.temp</div><div class="meta">0x2000_0040 · u16 · 100 Hz · sig_temp</div></div><span class="pill ok">已绑定</span></div>
+          <div class="li"><span class="dot err"></span><div class="grow"><div class="name">n32.fault</div><div class="meta">符号缺失 · 100 Hz</div></div><span class="pill err">未绑定</span></div>
+          <div class="li"><span class="dot off"></span><div class="grow"><div class="name">n32.debug_cnt</div><div class="meta">0x2000_0044 · u32 · 已禁用</div></div><span class="pill off">禁用</span></div>
+        </div>
+      </div>
+      <div class="sec"><h3>scope1 · 3 路</h3>
+        <div class="card">
+          <div class="li"><span class="dot warn"></span><div class="grow"><div class="name">CH1 / CH2 / CH3</div><div class="meta">动态信号 · 15 Hz · 来自 hello.signals[]</div></div><span class="pill warn">等待设备</span></div>
+        </div>
+      </div>`,
+    advanced: `
+      <div class="sec"><h3>读取计划（Runtime 编译结果）</h3>
+        <div class="kv card">
+          <dt>mcu1</dt><dd>3 个连续块 · 9 words · 预估 2.1 ms/轮</dd>
+          <dt>mcu2</dt><dd>1 个块 · 2 words · 预估 0.6 ms/轮</dd>
+          <dt>合并策略</dt><dd>gap ≤ 200 B 合并；超过拆块（按探针代价标定）</dd>
+        </div>
+      </div>
+      <div class="sec"><h3>速率与陈旧</h3>
+        <div class="kv card">
+          <dt>per-device</dt><dd>200 / 100 / 15 Hz 独立 reader，互不等待</dd>
+          <dt>hold</dt><dd>0（不补点；Frame 只标 stale）</dd>
+          <dt>显示时钟</dt><dd>合成器 60 fps，稀疏帧</dd>
+        </div>
+      </div>`,
+    diag: `
+      <div class="sec"><h3>绑定问题</h3>
+        <div class="card">
+          <div class="li"><span class="dot err"></span><div class="grow"><div class="name">motor.speed_ref</div><div class="meta">symbol not found in profiles/CW32L011/symbols.json @ 2026-11-18 21:40</div></div><button class="ghost">重新绑定</button></div>
+          <div class="li"><span class="dot err"></span><div class="grow"><div class="name">n32.fault</div><div class="meta">symbol not found · 可能是 #if 编译开关</div></div><button class="ghost">手填地址</button></div>
+        </div>
+      </div>
+      <div class="sec"><h3>最近变更</h3>
+        <div class="card" style="padding:10px 12px"><div class="jrn">
+          <div><span class="r">seq 41</span> <span class="t">22:35:12</span> <span class="who">tab A</span> signal.add sig_iqb</div>
+          <div><span class="r">seq 38</span> <span class="t">22:12:03</span> <span class="who">tab A</span> signal.update sig_dbg.enabled=false</div>
+        </div></div>
+      </div>`
+  },
+  filter: {
+    tag: 'STAGE 03', title: '信号筛选', kind: 'filter · 6 个节点',
+    sub: '<b>raw 是唯一真值</b> · 标定/平滑/派生都是纯投影 · 每个节点有自己的输出 id',
+    note: '改参数不重采样<br>历史按 filter@version 解释',
+    basic: `
+      <div class="sec"><h3>标定（无状态）</h3>
+        <div class="card">
+          <div class="li"><span class="dot cyan"></span><div class="grow"><div class="name">rpm → 转速</div><div class="meta">× 0.1 · offset 0 · rpm · 输入 sig_rpm · 输出 flt_rpm</div></div><span class="pill ok">v3</span></div>
+          <div class="li"><span class="dot cyan"></span><div class="grow"><div class="name">iq_a → 相电流</div><div class="meta">× 0.01 · A · 输入 sig_iqa · 输出 flt_iqa</div></div><span class="pill ok">v2</span></div>
+        </div>
+      </div>
+      <div class="sec"><h3>滤波（有状态）</h3>
+        <div class="card">
+          <div class="li"><span class="dot violet"></span><div class="grow"><div class="name">iq_a EMA</div><div class="meta">τ 20 ms · gap &gt; 200 ms 重置状态 · 输出 flt_iqa_f</div></div><span class="pill ok">运行中</span></div>
+        </div>
+      </div>
+      <div class="sec"><h3>派生与告警</h3>
+        <div class="card">
+          <div class="li"><span class="dot cyan"></span><div class="grow"><div class="name">power = vdc × iq</div><div class="meta">双输入表达式 · 输出 flt_power</div></div><span class="pill ok">运行中</span></div>
+          <div class="li"><span class="dot err"></span><div class="grow"><div class="name">堵转告警</div><div class="meta">rpm &lt; 100 且 iq &gt; 12 A 持续 200 ms · 只上报不介入</div></div><span class="pill err">0 触发</span></div>
+        </div>
+      </div>`,
+    advanced: `
+      <div class="sec"><h3>执行语义</h3>
+        <div class="kv card">
+          <dt>时间基准</dt><dd>按 t_src 计算，不按到达时间</dd>
+          <dt>缺口</dt><dd>状态滤波器 gap_ms 后重置，避免跨断点拖尾</dd>
+          <dt>版本</dt><dd>参数变更 → 新 version，旧块仍按旧版解释</dd>
+          <dt>位置</dt><dd>Runtime 内流式算子，单遍执行，O(信号数)</dd>
+        </div>
+      </div>
+      <div class="sec"><h3>节点 JSON</h3>
+        <div class="card" style="padding:10px 12px"><div class="jrn">
+{ "id": "flt_ema_iqa", "op": "filter",<br>
+&nbsp; "inputs": ["sig_iqa"], "ops": [{"op":"ema","tau_ms":20,"gap_ms":200}] }
+        </div></div>
+      </div>`,
+    diag: `
+      <div class="sec"><h3>运行统计</h3>
+        <div class="kv card">
+          <dt>每帧耗时</dt><dd>0.18 ms（12 路信号 / 6 节点）</dd>
+          <dt>丢弃</dt><dd>0 · 队列深度 0</dd>
+          <dt>告警状态</dt><dd>未触发（最近 10 min 最大 iq 8.4 A）</dd>
+        </div>
+      </div>
+      <div class="sec"><h3>最近变更</h3>
+        <div class="card" style="padding:10px 12px"><div class="jrn">
+          <div><span class="r">seq 42</span> <span class="t">22:37:05</span> <span class="who">tab A</span> filter.update flt_ema_iqa.tau=20</div>
+          <div><span class="r">seq 36</span> <span class="t">21:50:41</span> <span class="who">tab A</span> filter.add flt_alarm_stall</div>
+        </div></div>
+      </div>`
+  },
+  wave: {
+    tag: 'STAGE 04', title: '波形输出', kind: 'wave · 4 个节点',
+    sub: '<b>4 个 pane</b> · 表格 9 行 · 抽稀 1:4 · 只订阅输出 id，不持有信号副本',
+    note: '布局写 views/*.json<br>不写机型 config',
+    basic: `
+      <div class="sec"><h3>波形 pane</h3>
+        <div class="card">
+          <div class="li"><span class="dot cyan"></span><div class="grow"><div class="name">转速 / 电流</div><div class="meta">flt_rpm · flt_iqa_f · 左轴 rpm · 右轴 A · 20 s 窗口</div></div><span class="pill ok">跟随</span></div>
+          <div class="li"><span class="dot violet"></span><div class="grow"><div class="name">母线电压</div><div class="meta">flt_vdc · 0–60 V · 独立 pane</div></div><span class="pill ok">跟随</span></div>
+          <div class="li"><span class="dot amber"></span><div class="grow"><div class="name">温度</div><div class="meta">flt_temp · 0–120 °C · 采样保持</div></div><span class="pill warn">数据陈旧 1.2 s</span></div>
+          <div class="li"><span class="dot off"></span><div class="grow"><div class="name">scope CH1–4</div><div class="meta">动态信号 · 设备等待中 · 保留 pane</div></div><span class="pill off">等待</span></div>
+        </div>
+      </div>
+      <div class="sec"><h3>数值表</h3>
+        <div class="kv card">
+          <dt>行</dt><dd>9 行（按信号分组，不按列号）</dd>
+          <dt>刷新</dt><dd>SSE frame → 只更新对应行</dd>
+          <dt>缺列</dt><dd>显示 “—” 并标 stale，不整表重排</dd>
+        </div>
+      </div>`,
+    advanced: `
+      <div class="sec"><h3>渲染预算</h3>
+        <div class="kv card">
+          <dt>抽稀</dt><dd>每像素 min/max 包络，1:4</dd>
+          <dt>帧率</dt><dd>显示 60 fps，与采样率解耦</dd>
+          <dt>历史</dt><dd>按 Signal 读 Store 块，不做列重排</dd>
+        </div>
+      </div>
+      <div class="sec"><h3>视图引用</h3>
+        <div class="card" style="padding:10px 12px"><div class="jrn">
+{ "id": "view_main", "rev": 8,<br>
+&nbsp; "panes": [{"signals":["flt_rpm","flt_iqa_f"],"axis":"dual"}] }
+        </div></div>
+      </div>`,
+    diag: `
+      <div class="sec"><h3>渲染</h3>
+        <div class="kv card">
+          <dt>帧间隔</dt><dd>16.7 ms · 掉帧 0</dd>
+          <dt>陈旧</dt><dd>flt_temp 1.2 s（源 100 Hz 正常）</dd>
+          <dt>未渲染</dt><dd>0 个信号</dd>
+        </div>
+      </div>`
+  },
+  write: {
+    tag: 'STAGE 05', title: '写入控制', kind: 'write · 2 个节点',
+    sub: '<b>写操作必须显式绑定设备</b> · 不再回退到“主源” · 写前校验 + 读回验证',
+    note: '未解锁时禁止写入<br>写队列与读共用设备锁',
+    basic: `
+      <div class="warnbox"><b>已锁定</b>：写入需要先解锁；解锁只在本客户端有效，不跨刷新保存。</div>
+      <div class="sec"><h3>写入</h3>
+        <div class="card">
+          <div class="li"><span class="dot cyan"></span><div class="grow"><div class="name">目标转速 → mcu1</div><div class="meta">dev_mcu1 · 0x2000_00A0 · u16 · 0–3000 rpm · 步进 10</div></div><span class="pill off">锁定</span></div>
+          <div class="li"><span class="dot violet"></span><div class="grow"><div class="name">使能 → mcu2</div><div class="meta">dev_mcu2 · 0x4002_1000 · bit 0 · 开关 · 回读校验</div></div><span class="pill off">锁定</span></div>
+        </div>
+      </div>
+      <div class="sec"><h3>互锁</h3>
+        <div class="card">
+          <div class="li"><span class="dot err"></span><div class="grow"><div class="name">rpm &lt; 100 才允许改目标</div><div class="meta">读 flt_rpm · 不满足时按钮禁用并说明原因</div></div><span class="pill ok">生效</span></div>
+        </div>
+      </div>`,
+    advanced: `
+      <div class="sec"><h3>写入事务</h3>
+        <div class="kv card">
+          <dt>路径</dt><dd>write → 写队列 → 设备锁 → 读回 → 校验 → actions.jsonl</dd>
+          <dt>限幅</dt><dd>min/max 在服务端再次校验</dd>
+          <dt>速率</dt><dd>每设备 ≥ 50 ms 一条写命令</dd>
+          <dt>审计</dt><dd>谁、何时、旧值、新值、verified</dd>
+        </div>
+      </div>`,
+    diag: `
+      <div class="sec"><h3>最近写入</h3>
+        <div class="card" style="padding:10px 12px"><div class="jrn">
+          <div><span class="t">22:36:52</span> dev_mcu1 0x2000_00A0 1200 → 1500 <span class="r">verified</span></div>
+          <div><span class="t">22:35:10</span> dev_mcu2 0x4002_1000 bit0 1 → 1 <span class="r">verified</span></div>
+        </div></div>
+      </div>
+      <div class="sec"><h3>安全</h3>
+        <div class="kv card">
+          <dt>地址范围</dt><dd>仅 RAM 0x2000_0000–0x2000_2000 / SFR 0x4000_0000–0x5000_0000</dd>
+          <dt>未解锁</dt><dd>服务端拒绝（不依赖 UI）</dd>
+        </div>
+      </div>`
+  },
+  record: {
+    tag: 'STAGE 06', title: '录制与观测', kind: 'record',
+    sub: '<b>录制中</b> · Recording 在开始时冻结（Pipeline seq + 信号 schema），回看不受当前配置影响',
+    note: '录制文件只读<br>不随配置修改而改写',
+    basic: `
+      <div class="sec"><h3>当前录制</h3>
+        <div class="kv card">
+          <dt>ID</dt><dd>rec_20261118_2201</dd>
+          <dt>快照</dt><dd>pipeline seq 42 · runtime seq 42 · 信号 schema 12 条</dd>
+          <dt>数据</dt><dd>12.4 MB · 18 min · 0 丢块</dd>
+          <dt>路径</dt><dd>.takes/rec_20261118_2201/</dd>
+        </div>
+      </div>
+      <div class="sec"><h3>导出</h3>
+        <div class="card">
+          <div class="li"><span class="dot cyan"></span><div class="grow"><div class="name">CSV（按信号）</div><div class="meta">一列一个 Signal，缺块留空，不插值</div></div><button class="ghost">导出</button></div>
+          <div class="li"><span class="dot cyan"></span><div class="grow"><div class="name">截图</div><div class="meta">按当前视图渲染，不改采样</div></div><button class="ghost">生成</button></div>
+        </div>
+      </div>`,
+    advanced: `
+      <div class="sec"><h3>保留策略</h3>
+        <div class="kv card">
+          <dt>保留</dt><dd>最近 24 个录制会话（可配）</dd>
+          <dt>块大小</dt><dd>2000 点 / 块，压缩</dd>
+          <dt>上限</dt><dd>4 GB，超出淘汰最旧</dd>
+          <dt>overrun</dt><dd>跟不上时先降显示帧率，不降录制</dd>
+        </div>
+      </div>`,
+    diag: `
+      <div class="sec"><h3>观测</h3>
+        <div class="kv card">
+          <dt>块流</dt><dd>mcu1 200 Hz · mcu2 100 Hz · scope1 断开</dd>
+          <dt>环形</dt><dd>深度 128 / 4096 · overrun 0</dd>
+          <dt>精确回放</dt><dd>按块 seek，不重采样</dd>
+        </div>
+      </div>
+      <div class="sec"><h3>最近变更</h3>
+        <div class="card" style="padding:10px 12px"><div class="jrn">
+          <div><span class="r">seq 42</span> <span class="t">22:37:05</span> <span class="who">tab A</span> view.save view_main</div>
+        </div></div>
+      </div>`
+  }
+};
+
+const drawer = document.getElementById('drawer');
+const dBody = document.getElementById('dBody');
+const dTitle = document.getElementById('dTitle');
+const dSub = document.getElementById('dSub');
+const dTag = document.getElementById('dTag');
+const dNote = document.getElementById('dNote');
+let current = '';
+
+function setTab(tab) {
+  document.querySelectorAll('#dTabs .tab').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
+  const s = STAGES[current];
+  dBody.innerHTML = s[tab] || '<div class="muted">暂无</div>';
+  dBody.scrollTop = 0;
+}
+
+function openStage(key) {
+  const s = STAGES[key];
+  if (!s) return;
+  current = key;
+  dTag.textContent = s.tag;
+  dTitle.textContent = s.title;
+  dSub.innerHTML = s.sub;
+  dNote.innerHTML = s.note;
+  document.querySelectorAll('.row').forEach((r) => r.classList.toggle('active', r.dataset.stage === key));
+  drawer.classList.add('open');
+  setTab('basic');
+}
+
+function closeStage() {
+  drawer.classList.remove('open');
+  document.querySelectorAll('.row').forEach((r) => r.classList.remove('active'));
+  current = '';
+}
+
+document.getElementById('chain').addEventListener('click', (e) => {
+  const row = e.target.closest('.row');
+  if (row) openStage(row.dataset.stage);
+});
+document.getElementById('dTabs').addEventListener('click', (e) => {
+  const b = e.target.closest('.tab');
+  if (b) setTab(b.dataset.tab);
+});
+document.getElementById('dClose').onclick = closeStage;
+document.getElementById('dCancel').onclick = closeStage;
+document.getElementById('dSave').onclick = () => {
+  closeStage();
+  const t = document.getElementById('toast');
+  t.textContent = '已 append 1 个事件（base_seq=42）→ seq 43';
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), 2200);
+};
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { closeStage(); hideConflict(); }
+  const n = parseInt(e.key, 10);
+  if (n >= 1 && n <= 6) openStage(['device', 'signal', 'filter', 'wave', 'write', 'record'][n - 1]);
+});
+
+const conflict = document.getElementById('conflict');
+function showConflict() { conflict.classList.add('show'); document.body.classList.add('conflicted'); }
+function hideConflict() { conflict.classList.remove('show'); document.body.classList.remove('conflicted'); }
+document.getElementById('conflictBtn').onclick = showConflict;
+document.getElementById('conflictClose').onclick = hideConflict;
+
+const q = new URLSearchParams(location.search).get('open');
+if (q && STAGES[q]) openStage(q);
+if (location.search.includes('conflict=1')) showConflict();
+</script>
+</body>
+</html>
