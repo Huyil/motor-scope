@@ -569,6 +569,8 @@ event: overrun  data: {recording?, device, dropped}
 
 ![只读抽屉（左侧为波形页占位）](pipeline-drawer-preview.png)
 
+![可编辑抽屉（真实波形页）](pipeline-live-edit.png)
+
 - 左：6 级信号链，每行 `编号 + 标题 + 摘要 + 状态 + ›`。
 - 右：检视器，三个 tab：**基本 / 高级 / 诊断**；保存 = `append(base_seq, events)`。
 - 顶栏：`seq`、设备/信号计数、冲突状态。
