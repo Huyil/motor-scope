@@ -94,6 +94,8 @@
     sources: [],
     primarySource: '',
     activeSource: '',
+    // 每个源当前“启动”的信号输入（同一源只允许一个）
+    activeInput: {},
     catalogs: new Map(),
     ocdConfigs: new Map(),
     // S.rows: 用户拥有的所有行（含仅支撑 AVG 的隐藏通道、两个开关都关的行）
@@ -427,7 +429,8 @@
     D.btnRecExport = $('#btnRecExport');
     D.cardSourceVal = $('#cardSourceVal');
     D.btnAddSource = $('#btnAddSource');
-    D.sourceHeroes = $('#sourceHeroes');
+    D.sourceBar = $('#sourceBar');
+    D.inputCards = $('#inputCards');
     D.sourceChips = $('#sourceChips');
     D.srcAddLabel = $('#srcAddLabel');
     D.srcAddKind = $('#srcAddKind');
@@ -1579,6 +1582,9 @@
       scheduleHistoryReload();
       S.dirty = true;
     }
+    // 行集合/开关变化后，输入卡片要跟着增删（值由 updateInputValues 刷新）。
+    S.inputCardKey = '';
+    renderInputCards();
   }
 
   // ---------------------------------------------------------------- 写入模块
@@ -2670,18 +2676,12 @@
   // 面板本身仍由 ch906a scope 提供（默认 6768）；可用
   // window.CH906A_PANEL_URL 覆盖（例如把面板端口改成 6769）。
   function setupCh906aPanel() {
-    if (document.getElementById('ch906a-fab')) return;
+    if (document.getElementById('ch906a-overlay')) return;
     const localHost = ['127.0.0.1', 'localhost', '::1'].includes(location.hostname)
       ? '127.0.0.1' : location.hostname;
     const panelUrl = window.CH906A_PANEL_URL || `http://${localHost}:6768/`;
     const css = document.createElement('style');
     css.textContent = `
-      #ch906a-fab{position:fixed;right:18px;bottom:18px;z-index:9997;display:flex;align-items:center;gap:8px;
-        padding:12px 16px;border-radius:999px;border:1px solid rgba(56,189,248,.55);
-        background:rgba(9,18,32,.92);color:#dbe7ff;font:600 13px/1 system-ui,"Microsoft YaHei",sans-serif;
-        cursor:pointer;box-shadow:0 10px 30px rgba(0,0,0,.35);backdrop-filter:blur(8px);transition:.15s}
-      #ch906a-fab b{color:#38bdf8;font-weight:700}
-      #ch906a-fab:hover{border-color:#38bdf8;transform:translateY(-1px)}
       #ch906a-overlay{position:fixed;inset:0;z-index:9998;display:none;align-items:center;justify-content:center;
         background:rgba(2,8,18,.62);backdrop-filter:blur(4px)}
       #ch906a-overlay.open{display:flex}
@@ -2701,12 +2701,6 @@
     `;
     document.head.appendChild(css);
 
-    const fab = document.createElement('button');
-    fab.id = 'ch906a-fab';
-    fab.type = 'button';
-    fab.title = '双输入一致 + 允许写入开关';
-    fab.innerHTML = '<span>CH906A</span><b>写入</b>';
-
     const overlay = document.createElement('div');
     overlay.id = 'ch906a-overlay';
     overlay.innerHTML = `
@@ -2719,7 +2713,7 @@
         <iframe id="ch906a-frame" title="CH906A 写入" src="about:blank"></iframe>
         <div id="ch906a-hint">需要 ch906a scope 在运行（TCL 6767 / 面板 6768）。连不上时先启动桥，再重新打开。</div>
       </div>`;
-    document.body.append(fab, overlay);
+    document.body.append(overlay);
 
     const frame = overlay.querySelector('#ch906a-frame');
     const open = () => {
@@ -2730,12 +2724,17 @@
       overlay.classList.remove('open');
       frame.src = 'about:blank';
     };
-    fab.addEventListener('click', open);
     overlay.querySelector('#ch906a-close').addEventListener('click', close);
     overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) close(); });
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && overlay.classList.contains('open')) close();
     });
+    S.ch906aOpen = open;
+  }
+
+  function openCh906aPanel() {
+    if (typeof S.ch906aOpen === 'function') S.ch906aOpen();
+    else toast('CH906A 写入面板未就绪', 'err');
   }
 
   async function boot() {
@@ -4599,6 +4598,7 @@
         if (vt.conv) setTableNum(vt.conv, isCalibrated(v) ? fmtTableNum(convertedValue(v, rawValue(v, vals)), v) : '-', 'num vt-conv');
       }
     }
+    updateInputValues();
     refreshWriteUI();
     const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
     if (now - S.lastStatsAt > 240) {
@@ -4870,44 +4870,196 @@
 
   // ---------------------------------------------------------------- 多输入源 UI
   function renderSourceHeros() {
-    const box = D.sourceHeroes;
+    renderSourceBar();
+    renderInputCards();
+  }
+
+  function isCh906a(src) {
+    const text = String((src && (src.id + ' ' + src.label)) || '').toUpperCase();
+    return text.includes('CH906A');
+  }
+
+  function renderSourceBar() {
+    const box = D.sourceBar;
     if (!box) return;
-    const uiKey = JSON.stringify((S.sources || []).map((x) => [
-      x.id, x.label, x.kind, x.profile, x.profile_name, x.mcu, x.rate,
-      x.rate_actual, x.connected, x.error, x.color,
-    ])) + '|' + S.activeSource;
-    if (uiKey === S.sourceHeroKey) return;
-    S.sourceHeroKey = uiKey;
+    const list = S.sources || [];
+    const active = sourceInfo(S.activeSource) || list[0] || null;
+    const key = JSON.stringify({
+      list: list.map((x) => [x.id, x.label, x.kind, x.connected, x.error,
+        x.color, x.rate_actual, x.rate]),
+      active: S.activeSource,
+    });
+    if (key === S.sourceBarKey) return;
+    S.sourceBarKey = key;
     box.innerHTML = '';
-    const multi = (S.sources || []).length > 1;
-    for (const src of S.sources || []) {
-      const el = document.createElement('div');
-      const connected = !!src.connected;
-      const errText = src.error ? String(src.error) : '';
-      el.className = 'source-hero' + (src.id === S.activeSource ? ' active' : '') +
-        (connected ? '' : ' off') + (errText ? ' has-error' : '');
-      el.dataset.source = src.id;
-      el.style.setProperty('--src', src.color || '#22d3ee');
-      const state = errText ? '连接错误' : (connected ? '已连接' : '等待连接');
-      const stateCls = errText ? 'err' : (connected ? 'ok' : '');
-      const rate = fmtAxis(src.rate_actual || src.rate || 0);
-      const prof = src.profile_name || src.profile || '—';
-      const mcu = src.mcu ? (' · ' + src.mcu) : '';
-      el.innerHTML =
-        '<div class="sh-top"><span class="sh-dot"></span>' +
-        '<span class="sh-name" title="' + esc(src.label || src.id) + '">' + esc(src.label || src.id) + '</span>' +
-        '<span class="sh-kind">' + esc(src.kind || '?') + '</span></div>' +
-        '<div class="sh-meta">' + esc(prof + mcu + ' · ' + rate + ' Hz') + '</div>' +
-        '<div class="sh-foot"><span class="sh-state ' + stateCls + '" title="' + esc(state) + '">' +
-        esc(state) + '</span><span class="sh-actions">' +
-        '<button class="sh-btn" data-src-act="connect">' + (connected ? '断开' : '连接') + '</button>' +
-        '<button class="sh-btn" data-src-act="edit" title="编辑当前源连接">编辑</button>' +
-        (multi ? '<button class="sh-btn danger" data-src-act="remove" title="移除该输入源">×</button>' : '') +
-        '</span></div>' +
-        (errText
-          ? '<div class="sh-error" title="' + esc(errText) + '">' + esc(errText) + '</div>'
-          : '');
-      box.appendChild(el);
+    if (!list.length) {
+      box.innerHTML = '<span class="muted" style="font-size:11px">还没有输入源，点右上角“新增源”。</span>';
+      return;
+    }
+    for (const src of list) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'src-chip' + (src.id === S.activeSource ? ' active' : '');
+      b.dataset.source = src.id;
+      b.style.setProperty('--src', src.color || '#22d3ee');
+      const state = src.error ? '错误' : (src.connected ? '在线' : '待连接');
+      const stateCls = src.error ? 'err' : (src.connected ? 'ok' : '');
+      b.innerHTML = '<span class="dot"></span>' + esc(src.label || src.id) +
+        '<em>' + esc(isCh906a(src) ? '自定义' : (src.kind || '?')) + '</em>' +
+        '<span class="st ' + stateCls + '">' + esc(state) + '</span>';
+      b.title = (src.label || src.id) + ' · ' + (src.profile_name || src.profile || '—');
+      box.appendChild(b);
+    }
+    if (!active) return;
+    const actions = document.createElement('div');
+    actions.className = 'src-actions';
+    const add = (label, act, cls = '') => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.dataset.srcAct = act;
+      b.className = cls;
+      b.textContent = label;
+      actions.appendChild(b);
+    };
+    add(active.connected ? '断开' : '连接', 'connect');
+    add('复位', 'reset');
+    add('编辑', 'edit');
+    if (isCh906a(active)) add('写入', 'write', 'write');
+    if (list.length > 1) add('×', 'remove', 'danger');
+    box.appendChild(actions);
+  }
+
+  function renderInputCards() {
+    const box = D.inputCards;
+    if (!box) return;
+    const list = S.sources || [];
+    const rows = Array.from(S.rows.values()).filter(
+      (r) => r.kind !== 'virtual' && (r.table || r.plot));
+    const fallbackSid = S.activeSource || (list[0] && list[0].id) || '';
+    const sidOf = (r) => {
+      const sid = rowSourceId(r);
+      return sourceInfo(sid) ? sid : fallbackSid;
+    };
+    const key = JSON.stringify({
+      sources: list.map((x) => [x.id, x.label, x.connected, x.error, x.color, x.rate]),
+      rows: rows.map((r) => [r.id, sidOf(r), r.name, r.unit, r.color]),
+      active: S.activeInput,
+    });
+    if (key === S.inputCardKey) return;
+    S.inputCardKey = key;
+    box.innerHTML = '';
+    if (!list.length) {
+      box.innerHTML = '<div class="input-card off"><div class="ic-empty">还没有输入源。</div></div>';
+      return;
+    }
+    const latest = latestSample();
+    const vals = latest ? latest[1] : [];
+    for (const src of list) {
+      const srcRows = rows.filter((r) => sidOf(r) === src.id);
+      if (!srcRows.length) {
+        const el = document.createElement('div');
+        el.className = 'input-card off';
+        el.dataset.source = src.id;
+        el.style.setProperty('--src', src.color || '#22d3ee');
+        el.innerHTML = '<div class="ic-head"><span class="ic-src">' + esc(src.label || src.id) +
+          '</span><span class="ic-state">未选择信号</span></div>' +
+          '<div class="ic-empty">在左侧“已选择”里加入信号</div>' +
+          '<div class="ic-foot"><button class="ic-btn" data-ic-act="pick">去选择</button></div>';
+        box.appendChild(el);
+        continue;
+      }
+      for (const row of srcRows) {
+        const active = S.activeInput[src.id] === row.id;
+        const connected = !!src.connected;
+        const state = active ? (connected ? '运行中' : '待连接')
+          : (S.activeInput[src.id] ? '待切换' : '待启动');
+        const stateCls = active ? (connected ? 'ok' : 'err') : '';
+        const v = rowValue(row, vals);
+        const el = document.createElement('div');
+        el.className = 'input-card' + (active ? ' active' : '') + (connected ? '' : ' off');
+        el.dataset.source = src.id;
+        el.dataset.row = row.id;
+        el.style.setProperty('--src', row.color || src.color || '#22d3ee');
+        el.title = (src.label || src.id) + ' · ' + (row.name || row.id) +
+          (row.addr != null ? ' · 0x' + Number(row.addr).toString(16).toUpperCase() : '');
+        el.innerHTML =
+          '<div class="ic-head"><span class="ic-src">' + esc(src.label || src.id) +
+          '</span><span class="ic-state ' + stateCls + '">' + esc(state) + '</span></div>' +
+          '<div class="ic-name">' + esc(row.name || row.id) + '</div>' +
+          '<div class="ic-value">' + esc(fmtPhysical(row, v)) +
+          '<small>' + esc(row.unit || '') + '</small></div>' +
+          '<div class="ic-foot"><span class="ic-rate">' + esc(fmtAxis(src.rate_actual || src.rate || 0)) + ' Hz</span>' +
+          '<button class="ic-btn' + (active ? ' on' : '') + '" data-ic-act="' +
+          (active ? 'stop' : 'start') + '">' + (active ? '停止' : (S.activeInput[src.id] ? '切换' : '启动')) + '</button>' +
+          (isCh906a(src) ? '<button class="ic-btn write" data-ic-act="write">写入</button>' : '') +
+          '</div>';
+        box.appendChild(el);
+      }
+    }
+  }
+
+  function updateInputValues() {
+    const box = D.inputCards;
+    if (!box) return;
+    const latest = latestSample();
+    const vals = latest ? latest[1] : [];
+    for (const el of box.querySelectorAll('.input-card[data-row]')) {
+      const row = S.rows.get(el.dataset.row);
+      if (!row) continue;
+      const value = el.querySelector('.ic-value');
+      if (!value) continue;
+      value.innerHTML = esc(fmtPhysical(row, rowValue(row, vals))) +
+        '<small>' + esc(row.unit || '') + '</small>';
+    }
+  }
+
+  function activateInput(sid, rid) {
+    if (!sid || !rid) return;
+    S.activeInput[sid] = rid;
+    S.focusId = rid;
+    S.dirty = true;
+    if (S.activeSource !== sid) selectSource(sid);
+    S.inputCardKey = '';
+    renderInputCards();
+    const box = D.inputCards;
+    if (box) {
+      const el = Array.from(box.querySelectorAll('.input-card.active'))
+        .find((x) => x.dataset.row === rid);
+      if (el && el.scrollIntoView) {
+        try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) {}
+      }
+    }
+  }
+
+  async function startInput(sid, rid) {
+    const src = sourceInfo(sid);
+    if (!src) return;
+    if (!src.connected) {
+      await connectOneSource(sid);
+      const after = sourceInfo(sid);
+      if (!after || !after.connected) return;
+    }
+    activateInput(sid, rid);
+  }
+
+  function stopInput(sid) {
+    delete S.activeInput[sid];
+    S.focusId = '';
+    S.dirty = true;
+    S.inputCardKey = '';
+    renderInputCards();
+  }
+
+  async function resetOneSource(sid) {
+    const src = sourceInfo(sid);
+    if (!src) return;
+    if (!src.connected) { toast('未连接，不能复位', 'err'); return; }
+    if (!confirm('复位“' + (src.label || sid) + '”？电机可能重新启动。')) return;
+    try {
+      await post('/api/reset', { source: sid });
+      toast('已复位: ' + (src.label || sid), 'ok');
+    } catch (e) {
+      toast('复位失败: ' + brief(e.message), 'err');
     }
   }
 
@@ -5221,11 +5373,65 @@
     return payload;
   }
 
+  function askAxfModified(info) {
+    return new Promise((resolve) => {
+      const overlay = document.createElement('div');
+      overlay.className = 'axf-modal';
+      const fmt = (sec) => (sec ? new Date(Number(sec) * 1000).toLocaleString() : '—');
+      const prof = (info && info.profile) || {};
+      const name = prof.name || prof.id || '当前机型';
+      const src = (info && info.source) || {};
+      overlay.innerHTML = '<div class="axf-card">' +
+        '<div class="axf-head"><b>AXF 已修改</b><span>' + esc(name) + '</span></div>' +
+        '<div class="axf-body"><p>符号表生成后，AXF 文件又变了。直接连接可能读到旧地址。</p>' +
+        '<div class="axf-row"><span>文件</span><code>' + esc(src.axf || '') + '</code></div>' +
+        '<div class="axf-row"><span>符号生成</span><code>' + esc(fmt(info && info.axf_mtime)) + '</code></div>' +
+        '<div class="axf-row"><span>文件修改</span><code>' + esc(fmt(info && info.current_mtime)) + '</code></div>' +
+        '</div><div class="axf-foot">' +
+        '<button data-axf="cancel">取消</button>' +
+        '<button data-axf="ignore">忽略并连接</button>' +
+        '<button data-axf="update" class="primary">更新符号并连接</button>' +
+        '</div></div>';
+      document.body.appendChild(overlay);
+      const done = (v) => { overlay.remove(); resolve(v); };
+      overlay.querySelector('[data-axf="cancel"]').onclick = () => done('cancel');
+      overlay.querySelector('[data-axf="ignore"]').onclick = () => done('ignore');
+      overlay.querySelector('[data-axf="update"]').onclick = () => done('update');
+      overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) done('cancel'); });
+      document.addEventListener('keydown', function onKey(e) {
+        if (e.key === 'Escape') { document.removeEventListener('keydown', onKey); done('cancel'); }
+      });
+    });
+  }
+
   async function connectOneSource(sid) {
     const src = sourceInfo(sid);
     if (!src) return;
     S.activeSource = sid;
     renderSourceHeros();
+    // 连接前检查 AXF 是否在符号表生成后被改过；让用户选择更新或忽略。
+    const pid = String(src.profile || '');
+    if (pid) {
+      try {
+        const info = await fetchJSON('/api/catalog/source?profile=' + encodeURIComponent(pid));
+        if (info && info.modified) {
+          const choice = await askAxfModified(info);
+          if (choice === 'cancel') return;
+          if (choice === 'update') {
+            try {
+              await post('/api/catalog/axf', { profile: pid, axf: info.source.axf });
+              await loadCatalog(sid);
+              toast('符号表已更新: ' + (src.label || sid), 'ok');
+            } catch (e) {
+              toast('更新符号失败: ' + brief(e.message), 'err');
+              return;
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('AXF 修改检查失败', e);
+      }
+    }
     try {
       const res = await post('/api/sources/' + encodeURIComponent(sid) + '/connect',
         sourceConnectPayload(src), { timeout: 30000 });
@@ -5246,7 +5452,8 @@
       const cur = sourceInfo(sid);
       if (cur && !cur.error) {
         cur.error = msg;
-        S.sourceHeroKey = '';
+        S.sourceBarKey = '';
+        S.inputCardKey = '';
         renderSourceHeros();
       }
     }
@@ -9216,28 +9423,35 @@
       doConnect(mode);
     });
     $('#btnDisconnect').addEventListener('click', disconnectSource);
-    D.sourceHeroes?.addEventListener('click', (e) => {
-      const card = e.target.closest('.source-hero');
-      if (!card) return;
-      if (card.dataset.action === 'add-source' || e.target.closest('[data-action="add-source"]')) {
-        openSourceAdd();
-        return;
-      }
-      const sid = card.dataset.source || '';
+    D.sourceBar?.addEventListener('click', (e) => {
+      const chip = e.target.closest('.src-chip');
+      if (chip) { selectSource(chip.dataset.source); return; }
+      const act = e.target.closest('[data-src-act]')?.dataset.srcAct;
+      if (!act) return;
+      const sid = S.activeSource;
       if (!sid) return;
-      const act = e.target.closest('[data-src-act]')?.dataset.srcAct || 'select';
-      if (act === 'select') { selectSource(sid); return; }
       if (act === 'connect') {
         const src = sourceInfo(sid);
         if (src && src.connected) disconnectOneSource(sid);
         else connectOneSource(sid);
         return;
       }
-      if (act === 'edit') {
-        selectSource(sid).then(() => togglePanel('source'));
-        return;
-      }
+      if (act === 'reset') { resetOneSource(sid); return; }
+      if (act === 'edit') { selectSource(sid).then(() => togglePanel('source')); return; }
+      if (act === 'write') { openCh906aPanel(); return; }
       if (act === 'remove') { removeOneSource(sid); return; }
+    });
+    D.inputCards?.addEventListener('click', (e) => {
+      const card = e.target.closest('.input-card');
+      if (!card) return;
+      const sid = card.dataset.source || '';
+      const rid = card.dataset.row || '';
+      const act = e.target.closest('[data-ic-act]')?.dataset.icAct || '';
+      if (act === 'stop') { stopInput(sid); return; }
+      if (act === 'start') { startInput(sid, rid); return; }
+      if (act === 'write') { openCh906aPanel(); return; }
+      if (act === 'pick') { selectSource(sid); return; }
+      if (rid) activateInput(sid, rid);
     });
     D.sourceChips?.addEventListener('click', (e) => {
       const chip = e.target.closest('.source-chip');
@@ -10546,14 +10760,16 @@
     if (D.connRate) D.connRate.textContent =
       (S.sampler.rate_actual || S.sampler.rate || 0).toFixed(0) + ' Hz';
     if (D.connDev) {
-      const txt = S.usb.name ? devLabel({ name: S.usb.name, serial: S.usb.serial }) : '';
+      const txt = kind === 'openocd' && S.usb.name
+        ? devLabel({ name: S.usb.name, serial: S.usb.serial }) : '';
       D.connDev.textContent = txt;
       D.connDev.hidden = !txt;
     }
     if (D.connPill) {
       D.connPill.classList.toggle('on', !!connected);
       D.connPill.classList.toggle('warn', !connected || !!S.sampler.error);
-      const cur = S.usb.name || '自动（OpenOCD 自选）';
+      const cur = kind === 'openocd'
+        ? (S.usb.name || '自动（OpenOCD 自选）') : label;
       D.connPill.title = connected
         ? 'SWD / SDI 总线占用：调试器正在读取目标内存\n当前调试器：' + cur + ' · 点击切换'
         : '未连接 / 调试器：' + cur + ' · 点击切换调试器';

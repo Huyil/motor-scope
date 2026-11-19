@@ -764,6 +764,60 @@ body.booting #app { pointer-events: none; }
 .source-hero .sh-btn:hover { color: var(--text); border-color: #35507a; }
 .source-hero .sh-btn.danger:hover { color: var(--red); border-color: rgba(251,77,103,.5); }
 .source-hero.has-error { border-color: rgba(251,77,103,.35); }
+/* ---- 输入源条 + 每信号输入卡片（顶部按钮下沉到源/输入） ---- */
+.source-bar { display: flex; align-items: center; gap: 6px; min-width: 0; overflow-x: auto; padding-bottom: 2px; }
+.source-bar::-webkit-scrollbar { height: 4px; }
+.source-bar::-webkit-scrollbar-thumb { background: #1a2b45; border-radius: 4px; }
+.src-chip {
+  display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px;
+  border: 1px solid var(--line); border-radius: 999px; background: rgba(13,22,38,.7);
+  color: var(--muted); font-size: 11px; white-space: nowrap; cursor: pointer; flex: 0 0 auto;
+}
+.src-chip:hover { color: var(--text); border-color: var(--line2); }
+.src-chip.active { color: var(--text); border-color: rgba(34,211,238,.45); background: rgba(34,211,238,.08); }
+.src-chip .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--src, #22d3ee); box-shadow: 0 0 7px color-mix(in srgb, var(--src, #22d3ee) 55%, transparent); }
+.src-chip em { font-style: normal; font-family: var(--mono); font-size: 8.5px; color: var(--muted2); border: 1px solid var(--line2); border-radius: 4px; padding: 0 3px; }
+.src-chip .st { font-size: 9px; color: var(--muted2); }
+.src-chip .st.ok { color: var(--green); }
+.src-chip .st.err { color: var(--red); }
+.src-actions { display: flex; gap: 4px; margin-left: auto; flex: 0 0 auto; }
+.src-actions button {
+  height: 24px; padding: 0 7px; font-size: 9.5px; border: 1px solid var(--line2);
+  border-radius: 5px; background: rgba(8,14,26,.55); color: var(--muted); cursor: pointer;
+}
+.src-actions button:hover { color: var(--text); border-color: #35507a; }
+.src-actions button.danger:hover { color: var(--red); border-color: rgba(251,77,103,.5); }
+.src-actions button.write { color: var(--amber); border-color: rgba(245,158,11,.35); }
+
+.input-cards { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px; min-width: 0; }
+.input-cards::-webkit-scrollbar { height: 4px; }
+.input-cards::-webkit-scrollbar-thumb { background: #1a2b45; border-radius: 4px; }
+.input-card {
+  flex: 0 0 188px; position: relative; padding: 8px 10px 7px; border: 1px solid var(--line);
+  border-radius: 10px; background: linear-gradient(180deg, rgba(16,28,48,.72), rgba(13,22,38,.72));
+  cursor: pointer; min-width: 0;
+}
+.input-card::before { content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px; border-radius: 3px; background: var(--src, #22d3ee); opacity: .8; }
+.input-card:hover { border-color: var(--line2); }
+.input-card.active { border-color: color-mix(in srgb, var(--src, #22d3ee) 55%, var(--line)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--src, #22d3ee) 18%, transparent); }
+.input-card.off { opacity: .62; }
+.input-card .ic-head { display: flex; align-items: center; gap: 5px; min-width: 0; font-size: 9px; color: var(--muted2); }
+.input-card .ic-src { font-family: var(--mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.input-card .ic-state { margin-left: auto; font-size: 8.5px; white-space: nowrap; }
+.input-card .ic-state.ok { color: var(--green); }
+.input-card .ic-state.err { color: var(--red); }
+.input-card .ic-name { margin-top: 3px; font-size: 11.5px; font-weight: 600; color: #eaf6ff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.input-card .ic-value { margin-top: 2px; font-family: var(--mono); font-size: 18px; line-height: 1.1; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.input-card .ic-value small { margin-left: 3px; font-size: 9px; color: var(--muted); }
+.input-card .ic-foot { display: flex; align-items: center; gap: 4px; margin-top: 6px; }
+.input-card .ic-rate { font-family: var(--mono); font-size: 8.5px; color: var(--muted2); }
+.input-card .ic-btn { margin-left: auto; height: 20px; padding: 0 7px; font-size: 9px; border: 1px solid var(--line2); border-radius: 4px; background: rgba(8,14,26,.55); color: var(--muted); cursor: pointer; }
+.input-card .ic-btn:hover { color: var(--text); border-color: #35507a; }
+.input-card .ic-btn.on { color: var(--cyan); border-color: rgba(34,211,238,.45); background: rgba(34,211,238,.08); }
+.input-card .ic-btn.write { color: var(--amber); border-color: rgba(245,158,11,.35); }
+.input-card .ic-empty { margin-top: 8px; font-size: 10px; color: var(--muted2); }
+@media (max-width: 900px) { .input-card { flex-basis: 160px; } }
+
 .source-hero .sh-error {
   margin-top: 4px; padding: 3px 6px; border-radius: 5px;
   border: 1px solid rgba(251,77,103,.28); background: rgba(251,77,103,.07);
@@ -1440,3 +1494,28 @@ input[type="checkbox"]:checked::before { transform: rotate(-45deg) scale(1); }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .usb-dev-err { font-size: 11px; color: #ffb3c0; line-height: 1.5; }
 @media (max-width: 900px) { #panelProject { width: calc(100vw - 16px); } }
+
+/* ---- AXF 修改提示 ---- */
+.axf-modal {
+  position: fixed; inset: 0; z-index: 9999; display: flex; align-items: center; justify-content: center;
+  background: rgba(2,8,18,.62); backdrop-filter: blur(4px);
+}
+.axf-card {
+  width: min(520px, 92vw); border: 1px solid #233148; border-radius: 14px; overflow: hidden;
+  background: #0b1220; box-shadow: 0 28px 80px rgba(0,0,0,.55);
+}
+.axf-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid #1b2a44; }
+.axf-head b { font-size: 14px; color: #eaf6ff; }
+.axf-head span { font-size: 11px; color: #7f93ad; }
+.axf-body { padding: 14px 16px; font-size: 12px; color: #a9bdd6; line-height: 1.7; }
+.axf-body p { margin: 0 0 10px; }
+.axf-row { display: flex; gap: 10px; margin: 4px 0; font-size: 11px; }
+.axf-row span { width: 64px; color: #5c7089; flex: 0 0 auto; }
+.axf-row code { font-family: var(--mono); color: #9fd8e8; word-break: break-all; }
+.axf-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid #1b2a44; }
+.axf-foot button {
+  height: 28px; padding: 0 12px; border: 1px solid #243753; border-radius: 7px;
+  background: transparent; color: #7f93ad; font-size: 11.5px; cursor: pointer;
+}
+.axf-foot button:hover { color: #dbe7f5; border-color: #33507a; }
+.axf-foot button.primary { color: #bdf0fa; border-color: rgba(34,211,238,.45); background: rgba(34,211,238,.12); }

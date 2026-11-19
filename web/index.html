@@ -34,10 +34,6 @@
     </div>
 
     <div class="top-actions" id="topActions">
-      <button id="btnConnect" class="btn primary" title="连接 / 断开（再次按下释放调试器）" aria-label="连接 / 断开">
-        <svg viewBox="0 0 24 24"><path d="M9 7V3m6 4V3M7 7h10v4a5 5 0 0 1-10 0V7Zm5 9v4"/></svg>
-        <span class="btn-label">连接</span>
-      </button>
       <button id="btnSyncServer" class="btn" title="从服务器同步当前采样配置、历史和缓存（只读，不覆盖服务器）" aria-label="从服务器同步">
         <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 21h16"/></svg>
         <span class="btn-label">同步</span>
@@ -47,13 +43,9 @@
         <svg viewBox="0 0 24 24" class="ico-play hidden"><path d="M8 5l12 7-12 7z"/></svg>
         <span class="btn-label">暂停</span>
       </button>
-      <button id="btnReset" class="btn" title="复位目标（SWD SYSRESETREQ；电机可能重新启动）" aria-label="复位">
-        <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4"/></svg>
-        <span class="btn-label">复位</span>
-      </button>
       <button id="btnAddSource" class="btn" title="新增信号源" aria-label="新增信号">
         <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
-        <span class="btn-label">新增信号</span>
+        <span class="btn-label">新增源</span>
       </button>
       <button id="btnChart" class="btn" title="显示 / 隐藏波形分区" aria-label="波形" aria-pressed="true">
         <svg viewBox="0 0 24 24"><path d="M3 15h4l2-7 3 11 2.5-8 2 4H21"/></svg>
@@ -108,7 +100,8 @@
 
     <main id="main">
       <section id="hero">
-        <div id="sourceHeroes" class="source-heroes" aria-label="输入源"></div>
+        <div id="sourceBar" class="source-bar" aria-label="输入源"></div>
+        <div id="inputCards" class="input-cards" aria-label="信号输入"></div>
         <div id="heroMetrics" class="hero-metrics">
         <div class="metric ctl-card" id="cardSource" data-go="source" role="button" tabindex="0" title="选择并连接信号源">
           <span class="ctl-head"><span class="ctl-kicker">当前源</span><span class="ctl-go">›</span></span>

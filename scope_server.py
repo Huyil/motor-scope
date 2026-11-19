@@ -3697,6 +3697,28 @@ class App:
             path = resolve_source_path(raw) if raw else ""
             source[key] = path
             exists[key] = bool(path and os.path.isfile(path))
+        catalog_meta = self.catalog.get("meta") or {}
+        stored_mtime = catalog_meta.get("axf_mtime")
+        stored_size = catalog_meta.get("axf_size")
+        current_mtime = 0
+        current_size = 0
+        if exists.get("axf"):
+            try:
+                current_mtime = int(os.path.getmtime(source["axf"]))
+                current_size = int(os.path.getsize(source["axf"]))
+            except OSError:
+                current_mtime = 0
+                current_size = 0
+        modified = False
+        reason = ""
+        try:
+            if exists.get("axf") and stored_mtime:
+                if current_mtime > int(stored_mtime) + 1:
+                    modified, reason = True, "mtime"
+                elif stored_size and current_size != int(stored_size):
+                    modified, reason = True, "size"
+        except (TypeError, ValueError):
+            modified, reason = False, ""
         return {
             "ok": True,
             "profile": profiles.summary(meta, self.profiles_root),
@@ -3704,6 +3726,12 @@ class App:
             "exists": exists,
             "counts": dict(meta.get("counts") or {}),
             "updated_at": str(meta.get("updated_at") or ""),
+            "axf_mtime": int(stored_mtime) if stored_mtime else 0,
+            "axf_size": int(stored_size) if stored_size else 0,
+            "current_mtime": current_mtime,
+            "current_size": current_size,
+            "modified": bool(modified),
+            "modified_reason": reason,
         }
 
     def update_catalog_source(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -4842,12 +4870,22 @@ class App:
                 value -= 1 << width
         return {"ok": True, "addr": addr, "size": size, "value": value, "word": word}
 
-    def reset_target(self) -> Dict[str, Any]:
+    def reset_target(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """SWD 复位：ARM 用 AIRCR.SYSRESETREQ，RISC-V 用 OpenOCD reset。
 
         不 halt 常驻：复位后目标从复位向量重新运行；采样线程会自动恢复读取。
+        ``payload.source`` 指定源；缺省用当前主源（兼容旧调用）。
         """
-        src = self.source
+        payload = dict(payload or {})
+        sid = str(payload.get("source") or "")
+        src = None
+        manager = getattr(self, "manager", None)
+        if sid and manager is not None:
+            inst = manager.get(sid)
+            if inst is not None and inst.backend is not None:
+                src = inst.backend
+        if src is None:
+            src = self.source
         if src is None:
             raise RuntimeError("未连接，不能复位")
         client = getattr(src, "client", None)
@@ -5777,7 +5815,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/read":
                 return self._json(self.app.read_value(payload))
             if path in ("/api/reset", "/api/control/reset"):
-                return self._json(self.app.reset_target())
+                return self._json(self.app.reset_target(payload))
             if path == "/api/reginfo/import":
                 return self._json(self.app.import_reginfo(payload))
             if path == "/api/write":
