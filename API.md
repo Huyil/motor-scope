@@ -661,6 +661,69 @@ curl -s -X POST http://127.0.0.1:8765/api/sources/n32g003 \
 - 重新 `{"enabled": true}` 后从当前时刻继续，中间这段在波形上表现为 gap；
 - `/api/sources`、`/api/status` 的 `sources[]` 会返回 `enabled`。
 
+### 5.6.2 烧录 / 编译 / 路径（Keil，需 Windows）
+
+给 DR2108 这类 Keil 工程用。所有烧录都会先断开对应源释放 H7-TOOL，
+成功后按需重建符号表，再自动重连。
+
+**查 AXF 状态 / 读当前烧录配置**
+
+```bash
+curl -s 'http://127.0.0.1:8765/api/catalog/source?profile=DR2108'
+```
+
+返回 `source.axf`、`axf_mtime` / `current_mtime`、`modified` /
+`modified_reason`，以及 `profile.flash`（`project` / `target` / `artifact`）。
+
+**保存该机型自己的工程 / 产物名**
+
+```bash
+curl -s -X POST http://127.0.0.1:8765/api/sources/dr2108/flash/config \
+  -H 'Content-Type: application/json' \
+  -d '{"project":"D:\\Code\\N32_DR2108\\DR2108AB_Project\\MDK-ARM\\LA24020.uvprojx",
+       "artifact":"LA24020.axf","target":"N32G003"}'
+```
+
+- `project` 必须是存在的 `.uvprojx`；
+- `artifact` 可只写 `LA24020.axf`（默认放 `Objects/`），也可写完整 AXF 路径；
+- `target` 可留空（用工程默认）；
+- 只写 `profile.json`，不编译、不烧录。
+
+**只编译（可反复调用）**
+
+```bash
+curl -s -X POST http://127.0.0.1:8765/api/sources/dr2108/build \
+  -H 'Content-Type: application/json' -d '{}'
+# 只看命令不执行：
+curl -s -X POST http://127.0.0.1:8765/api/sources/dr2108/build \
+  -H 'Content-Type: application/json' -d '{"dry_run":true}'
+```
+
+返回 `ok` / `returncode` / `log` / `axf_exists` / `seconds`。
+`dry_run` 返回 `build_plan.cmd`，不启动 UV4。
+
+**烧录**
+
+```bash
+# 只看命令：
+curl -s -X POST http://127.0.0.1:8765/api/sources/dr2108/flash \
+  -H 'Content-Type: application/json' -d '{"dry_run":true}'
+
+# 真烧录（必须显式 confirm）：
+curl -s -X POST http://127.0.0.1:8765/api/sources/dr2108/flash \
+  -H 'Content-Type: application/json' \
+  -d '{"confirm":true,"update_symbols":true}'
+```
+
+- `confirm: true` 必填，防止误触；
+- `update_symbols` 默认 `true`：烧完重建符号表并按原 id 恢复通道；
+- `build: true` 可选：脚本模式“先编译再烧”，编译判定失败会中止；
+- 返回 `log`、`built`、`updated_symbols`、`reconnected`、`modified`。
+- 编译/烧录有进程级串行锁，双击不会并发开两个 UV4。
+
+> N32G003 的 OpenOCD target cfg 没有 flash bank，默认走 Keil；
+> 其它已有 flash bank 的机型可把 `profile.flash.tool` 设为 `openocd`。
+
 ### 5.7 Pipeline 只读预览（Pipeline v5）
 
 P1 新增两个只读接口，用于新“信号链”页和迁移期的影子对比。**不改变采样行为，也不写任何配置。**
