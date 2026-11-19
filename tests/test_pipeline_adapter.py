@@ -120,6 +120,13 @@ class AdapterTest(unittest.TestCase):
         self.assertFalse(any(temp2.id in w.inputs or temp_filter2.id in w.inputs
                              for w in state2.waves.values()))
 
+    def test_disabled_source_maps_to_disabled_device(self):
+        mgr = build_manager()
+        mgr.sources["mcu2"].enabled = False
+        state = adapter.from_manager(mgr, FakeApp())
+        self.assertFalse(state.devices["dev_mcu2"].enabled)
+        self.assertTrue(state.devices["dev_mcu1"].enabled)
+
     def test_empty_manager(self):
         state = adapter.from_manager(None, FakeApp())
         self.assertEqual(state.seq, 0)

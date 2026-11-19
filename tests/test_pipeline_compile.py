@@ -150,6 +150,13 @@ class ReaderCompileTest(unittest.TestCase):
 # 基础校验
 # ---------------------------------------------------------------------------
 
+    def test_disabled_device_stays_out_of_readers(self):
+        state = self._state()
+        state.devices["dev_b"].enabled = False
+        runtime = pipeline_compile.compile_pipeline(state)
+        self.assertTrue(runtime.valid, runtime.errors)
+        self.assertEqual([r for r in runtime.readers if r["device"] == "dev_b"], [])
+
 class ValidationTest(unittest.TestCase):
     def test_signal_with_missing_device_is_error(self):
         state = model.PipelineState()

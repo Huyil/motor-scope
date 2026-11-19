@@ -389,6 +389,8 @@ def _build_readers(state: model.PipelineState) -> List[Dict[str, Any]]:
         dev_id = str(getattr(sig, "device", "") or "")
         if dev_id not in devices:
             continue
+        if not bool(getattr(devices[dev_id], "enabled", True)):
+            continue
         rate = getattr(sig, "rate", None)
         if not _is_number(rate) or not (1.0 <= float(rate) <= 300.0):
             continue

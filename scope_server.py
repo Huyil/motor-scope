@@ -2137,7 +2137,24 @@ class SourceManager:
             grouped[sid].append(sig)
             flat.append(sig)
         for sid, sigs in grouped.items():
-            self.sources[sid].signals = sigs
+            # 只更新本次 payload 里真正出现的源；其它源保持原采样集。
+            # 否则一个只带 N32G003 行的旧 localStorage / 另一个标签页会把
+            # CH906A 等源的信号清空，表现为重启后信号丢光。
+            if sigs:
+                self.sources[sid].signals = sigs
+        # 采样集 = 本次 payload 的信号 + 未被本次 payload 覆盖的源原有信号。
+        # payload 完全为空时保持旧语义（清空缺省），供会话配置兜底测试/接口使用。
+        if raw:
+            flat = []
+            seen = set()
+            for inst in self.sources.values():
+                for sig in inst.signals:
+                    if sig.key in seen:
+                        continue
+                    seen.add(sig.key)
+                    flat.append(sig)
+        else:
+            flat = []
         for inst in self.sources.values():
             worker = getattr(inst, "worker", None)
             if worker is not None:

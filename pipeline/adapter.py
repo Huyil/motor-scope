@@ -70,7 +70,7 @@ def from_manager(manager: Any, app: Any = None) -> model.PipelineState:
             driver=str(getattr(inst, "kind", "") or "openocd"),
             connection=dict(getattr(inst, "connection", None) or {}),
             profile=prof.id,
-            enabled=True,
+            enabled=bool(getattr(inst, "enabled", True)),
             color=str(getattr(inst, "color", "") or ""),
         )
 
