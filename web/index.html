@@ -393,6 +393,22 @@
                       stroke-linecap="round" stroke-linejoin="round"></path>
               </svg><span class="cf-label">框选</span>
             </button>
+            <button id="btnWaveUpdate" class="chart-full" type="button"
+                    title="检测 AXF 是否变化；有变化时重建符号表并刷新波形">
+              <svg class="cf-ico" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+                <path d="M8 2v7m0 0L5 6m3 3 3-3M3 13h10"
+                      fill="none" stroke="currentColor" stroke-width="1.6"
+                      stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg><span class="cf-label">更新</span>
+            </button>
+            <button id="btnWaveRefresh" class="chart-full" type="button"
+                    title="刷新波形：重新同步采样配置、重连数据流并拉取历史">
+              <svg class="cf-ico" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+                <path d="M13 8a5 5 0 1 1-1.5-3.6M13 2v3.5H9.5"
+                      fill="none" stroke="currentColor" stroke-width="1.6"
+                      stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg><span class="cf-label">刷新</span>
+            </button>
             <label class="tool"><span>窗口</span>
               <select id="winSel">
                 <option value="5">5 s</option>

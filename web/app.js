@@ -232,6 +232,8 @@
     },
     es: null,
     sseReady: false,
+    serverKeys: [],          // 服务端当前采样列顺序（SSE config.signals）
+    colMap: [],              // 客户端 S.signals -> 服务端列号
     clientId: '',
     clientNo: 0,
     presence: [],
@@ -364,6 +366,8 @@
     D.pinTip = $('#pinTip');
     D.measureTip = $('#measureTip');
     D.btnMeasure = $('#btnMeasure');
+    D.btnWaveRefresh = $('#btnWaveRefresh');
+    D.btnWaveUpdate = $('#btnWaveUpdate');
     D.timelineBar = $('#timelineBar');
     D.tlMode = $('#tlMode');
     D.tlModeText = $('#tlModeText');
@@ -4221,6 +4225,93 @@
   }
 
   // ---------------------------------------------------------------- SSE
+  async function updateSymbolsFromAxf(showToast = true) {
+    if (S.updatingSymbols) return;
+    const pid = String(S.profiles.active || '');
+    if (!pid) { if (showToast) toast('当前没有机型', 'err'); return; }
+    S.updatingSymbols = true;
+    try {
+      const info = await fetchJSON('/api/catalog/source?profile=' + encodeURIComponent(pid));
+      if (!info || !((info.exists || {}).axf)) {
+        if (showToast) toast('AXF 不存在，无法更新符号表', 'err');
+        return;
+      }
+      if (!info.modified) {
+        if (showToast) toast('AXF 未变化，符号表已是最新', 'ok');
+        return;
+      }
+      if (showToast) toast('检测到 AXF 已更新，正在重建符号表…');
+      const res = await post('/api/catalog/axf',
+        { profile: pid, axf: info.source.axf }, { timeout: 120000 });
+      await loadCatalog(S.activeSource);
+      await refreshWaveform(false);
+      S.machineCardKey = '';
+      renderSourceHeros();
+      if (showToast) {
+        const n = res && res.counts ? res.counts.variables : '';
+        toast('符号表已更新' + (n !== '' ? '：' + n + ' 变量' : ''), 'ok');
+      }
+    } catch (e) {
+      if (showToast) toast('更新失败: ' + brief(e.message), 'err');
+    } finally {
+      S.updatingSymbols = false;
+    }
+  }
+
+  async function refreshWaveform(showToast = true) {
+    if (S.refreshing) return;
+    S.refreshing = true;
+    try {
+      if (!S.sseReady || !S.es || S.es.readyState === 2) {
+        try { connectSSE(); } catch (e) { console.warn(e); }
+      }
+      try {
+        const st = await fetchJSON('/api/status', { timeout: 12000 });
+        applyStatus(st);
+      } catch (e) { console.warn('refresh status', e); }
+      // 把本页采样集重新下发，确保服务端有本页需要的列
+      try { await sendConfig(true); } catch (e) { console.warn('refresh config', e); }
+      S.samples = [];
+      S.lastT = 0;
+      S.liveEnd = 0;
+      S.liveEndAt = 0;
+      S.cacheSamples = null;
+      S.cacheRange = null;
+      S.cacheLockAt = 0;
+      await loadHistory();
+      scheduleCacheWindow(0);
+      S.dirty = true;
+      refreshLiveValues();
+      renderSelected();
+      if (showToast) {
+        toast(S.samples.length
+          ? '波形已刷新（' + S.samples.length + ' 点）'
+          : '已刷新，但仍无样本：请检查源是否连接/采样', S.samples.length ? 'ok' : 'err');
+      }
+    } catch (e) {
+      if (showToast) toast('刷新失败: ' + brief(e.message), 'err');
+    } finally {
+      S.refreshing = false;
+    }
+  }
+
+  // 服务端采样列顺序可能和本页不同（另一个标签页改过采样集）。
+  // 用 key 建映射，历史/实时样本都按 key 对齐到本页列。
+  function setServerSignals(list) {
+    if (!Array.isArray(list)) return;
+    S.serverKeys = list.map((x) => String((x && (x.key || x.id)) || ''));
+    S.colMap = S.signals.map((sig) => {
+      const key = String((sig && (sig.key || sig.id)) || '');
+      return S.serverKeys.indexOf(key);
+    });
+  }
+
+  function mapSampleValues(vals) {
+    if (!S.colMap.length || !S.serverKeys.length) return vals;
+    if (vals.length !== S.serverKeys.length) return null;
+    return S.colMap.map((i) => (i < 0 || i >= vals.length ? null : vals[i]));
+  }
+
   function connectSSE() {
     if (S.es) S.es.close();
     if (!S.viewHeartbeat) {
@@ -4238,6 +4329,7 @@
           applySignalFlags(msg.config.signal_flags);
         }
         S.sseReady = true;
+        setServerSignals(msg.config?.signals || []);
         S.clientId = String(msg.clientId || '');
         S.clientNo = Number(msg.clientNo) || 0;
         updatePresence(msg.presence);
@@ -4278,6 +4370,7 @@
         sendViewState(true);
       } else if (msg.type === 'config') {
         // 任一客户端改了共享监视集/参数, 所有客户端同步
+        setServerSignals(msg.config?.signals || []);
         applySourceRates(msg.config?.sources);
         adoptSharedConfig(msg.config?.signals || [], msg.config?.rate);
       } else if (msg.type === 'presence') {
@@ -4332,17 +4425,35 @@
         // 老服务端不支持 limit 时退回 seconds（服务端上限 180 s）
         r = await fetchJSON('/api/history?seconds=180');
       }
-      if (r && Array.isArray(r.samples) && r.samples.length) mergeHistory(r.samples);
+      if (r && Array.isArray(r.signals) && r.signals.length) {
+        setServerSignals(r.signals);
+      }
+      if (r && Array.isArray(r.samples) && r.samples.length) {
+        mergeHistory(r.samples, r.signals);
+      }
     } catch {}
   }
 
-  function mergeHistory(list) {
+  function mergeHistory(list, sigList) {
     const map = new Map();
     for (const s of S.samples) map.set(s[0], s);
+    let idx = null;
+    if (Array.isArray(sigList) && sigList.length) {
+      const pos = new Map();
+      sigList.forEach((x, i) => {
+        if (x && x.key) pos.set(String(x.key), i);
+        if (x && x.id) pos.set(String(x.id), i);
+      });
+      idx = S.signals.map((x) => {
+        const key = String((x && (x.key || x.id)) || '');
+        return pos.has(key) ? pos.get(key) : -1;
+      });
+    }
     for (const s of list) {
       if (!Array.isArray(s) || s.length < 2) continue;
       if (S.displaySince > 0 && Number(s[0]) <= S.displaySince) continue;
-      const vals = s[1] || [];
+      let vals = s[1] || [];
+      if (idx) vals = idx.map((i) => (i < 0 || i >= vals.length ? null : vals[i]));
       // 配置切换期间服务端还可能吐旧列数的样本，丢掉避免列错位
       if (!S.signals.length || vals.length !== S.signals.length) continue;
       if (!map.has(s[0])) map.set(s[0], [Number(s[0]), vals]);
@@ -4366,11 +4477,11 @@
     const nchan = S.signals.length;
     for (const item of batch) {
       const t = Number(item[0]);
-      const vals = item[1] || [];
+      const vals0 = item[1] || [];
       if (!isFinite(t)) continue;
       if (S.displaySince > 0 && t <= S.displaySince) continue;
-      // 旧配置的在途样本列数不同，丢弃
-      if (!nchan || vals.length !== nchan) continue;
+      const vals = mapSampleValues(vals0) || (vals0.length === nchan ? vals0 : null);
+      if (!vals || vals.length !== nchan) continue;
       S.samples.push([t, vals]);
       S.lastT = t;
     }
@@ -9373,6 +9484,8 @@
     D.chart.addEventListener('pointercancel', onMeasureUp);
     D.chart.addEventListener('lostpointercapture', onMeasureUp);
     D.btnMeasure?.addEventListener('click', toggleMeasure);
+    D.btnWaveRefresh?.addEventListener('click', () => refreshWaveform());
+    D.btnWaveUpdate?.addEventListener('click', () => updateSymbolsFromAxf());
     syncMeasureUI();
     D.chart.addEventListener('click', (e) => {
       if (e.button !== 0 || S.measure.on) return;
