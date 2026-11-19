@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""烧录计划：Keil UV4 命令 / AXF 修改检测（不执行真实烧录）。"""
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from types import SimpleNamespace
+
+import scope_server
+
+
+class FlashPlanTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ms-flash-")
+        self.root = os.path.join(self.tmp, "profiles")
+        os.makedirs(os.path.join(self.root, "DR2108"))
+        self.uv4 = os.path.join(self.tmp, "UV4.exe")
+        with open(self.uv4, "wb") as f:
+            f.write(b"MZ")
+        self.project = os.path.join(self.tmp, "LA24020.uvprojx")
+        with open(self.project, "w", encoding="utf-8") as f:
+            f.write("<Targets><Target><TargetName>N32G003</TargetName>"
+                    "<Device>N32G003F5</Device></Target></Targets>")
+        self.axf = os.path.join(self.tmp, "LA24020.axf")
+        with open(self.axf, "wb") as f:
+            f.write(b"AXF" * 10)
+        self.mgr = scope_server.SourceManager.__new__(scope_server.SourceManager)
+        self.mgr.app = SimpleNamespace(project=self.tmp, openocd_override=None,
+                                       profiles_root=self.root)
+        self.inst = SimpleNamespace(
+            id="dr2108", profile_id="DR2108", connection={},
+            profile={"id": "DR2108", "source": {"axf": self.axf}})
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_keil_flash_command(self):
+        plan = self.mgr._flash_plan(
+            self.inst, self.axf, self.axf, "keil", {},
+            {"uv4": self.uv4, "project": self.project, "target": ""})
+        self.assertEqual(plan["tool"], "keil")
+        self.assertEqual(plan["target"], "N32G003")
+        self.assertEqual(plan["cmd"][0], self.uv4)
+        self.assertIn("-f", plan["cmd"])
+        self.assertIn("-j0", plan["cmd"])
+        self.assertIn(self.project, plan["cmd"])
+        self.assertTrue(plan["log"].endswith(".log"))
+
+    def test_axf_modified_detection(self):
+        meta = {"meta": {"axf_mtime": int(os.path.getmtime(self.axf)) - 100,
+                         "axf_size": os.path.getsize(self.axf)}}
+        with open(os.path.join(self.root, "DR2108", "signals.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(meta, f)
+        info = self.mgr._axf_modified("DR2108", self.axf)
+        self.assertTrue(info["modified"])
+        self.assertEqual(info["reason"], "mtime")
+
+        meta["meta"]["axf_mtime"] = int(os.path.getmtime(self.axf))
+        with open(os.path.join(self.root, "DR2108", "signals.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(meta, f)
+        info = self.mgr._axf_modified("DR2108", self.axf)
+        self.assertFalse(info["modified"])
+
+    def test_axf_modified_size_change(self):
+        meta = {"meta": {"axf_mtime": int(os.path.getmtime(self.axf)),
+                         "axf_size": os.path.getsize(self.axf) - 1}}
+        with open(os.path.join(self.root, "DR2108", "signals.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(meta, f)
+        info = self.mgr._axf_modified("DR2108", self.axf)
+        self.assertTrue(info["modified"])
+        self.assertEqual(info["reason"], "size")
+
+
+if __name__ == "__main__":
+    unittest.main()

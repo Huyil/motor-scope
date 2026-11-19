@@ -48,6 +48,17 @@ class ApplyConfigMultiSourceTest(unittest.TestCase):
         # 实际下发的采样集包含两个源
         self.assertEqual(self.applied[-1], ["m1::T1.a", "m2::T2.b"])
 
+    def test_unknown_source_rows_are_ignored(self):
+        # 旧页面还带着已经删除的源：不能 500，现有源照常更新。
+        payload = {"signals": [self.s1.to_dict(),
+                               {"id": "old.x", "addr": 0x20000008,
+                                "source": "gone", "key": "gone::old.x"}],
+                   "fusion_rate": 20}
+        scope_server.SourceManager.apply_config(self.mgr, payload)
+        self.assertEqual([s.key for s in self.mgr.sources["m1"].signals], ["m1::T1.a"])
+        self.assertEqual([s.key for s in self.mgr.sources["m2"].signals], ["m2::T2.b"])
+        self.assertEqual(self.applied[-1], ["m1::T1.a", "m2::T2.b"])
+
     def test_empty_payload_still_clears(self):
         scope_server.SourceManager.apply_config(self.mgr, {"signals": []})
         self.assertEqual([s.key for s in self.mgr.sources["m1"].signals], ["m1::T1.a"])

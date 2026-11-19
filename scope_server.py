@@ -2115,7 +2115,9 @@ class SourceManager:
             if sid == "default" and "default" not in self.sources:
                 sid = self.primary_id or next(iter(self.sources), "")
             if sid not in self.sources:
-                raise RuntimeError("未知输入源: %s" % sid)
+                # 旧页面 / 旧 localStorage 还带着已删除的源：忽略这几行，
+                # 不要整份配置 500，否则新页面会一直停在“未知输入源”。
+                continue
             if sid != "default" and key_raw.startswith("default::"):
                 key_raw = sid + key_raw[len("default"):]
             if not local_id and "::" in key_raw:
@@ -2631,6 +2633,227 @@ class SourceManager:
         self._save_workspace()
         return {"ok": True, "source": inst.status(),
                 "sources": [s.status() for s in self.sources.values()]}
+
+    def _axf_modified(self, profile_id: str, raw_axf: str) -> Dict[str, Any]:
+        """比较 signals.json 记录的 AXF 与磁盘上的当前 AXF。"""
+        data = profiles.load_catalog(profile_id, self.app.profiles_root) or {}
+        meta = data.get("meta") or {}
+        stored_mtime = int(meta.get("axf_mtime") or 0)
+        stored_size = int(meta.get("axf_size") or 0)
+        path = resolve_source_path(raw_axf)
+        cur_mtime = cur_size = 0
+        if path and os.path.isfile(path):
+            try:
+                cur_mtime = int(os.path.getmtime(path))
+                cur_size = int(os.path.getsize(path))
+            except OSError:
+                pass
+        modified, reason = False, ""
+        if stored_mtime and cur_mtime > stored_mtime + 1:
+            modified, reason = True, "mtime"
+        elif stored_size and cur_size and cur_size != stored_size:
+            modified, reason = True, "size"
+        return {"modified": modified, "reason": reason,
+                "axf_mtime": stored_mtime, "axf_size": stored_size,
+                "current_mtime": cur_mtime, "current_size": cur_size,
+                "exists": bool(path and os.path.isfile(path))}
+
+    def _flash_plan(self, inst: SourceInstance, raw_axf: str, axf: str,
+                    tool: str, flash_cfg: Dict[str, Any],
+                    payload: Dict[str, Any]) -> Dict[str, Any]:
+        """构造烧录命令。默认 Keil UV4（N32G003 的 FLM 在 Keil 里）。"""
+        if tool == "keil":
+            import ntpath
+            uv4 = str(payload.get("uv4") or flash_cfg.get("uv4")
+                      or os.environ.get("KEIL_UV4") or "").strip()
+            if not uv4:
+                for cand in (r"C:\Keil_v5\UV4\UV4.exe", r"C:\Keil\UV4\UV4.exe",
+                             r"D:\Keil_v5\UV4\UV4.exe"):
+                    if os.path.isfile(profiles.host_path(cand)):
+                        uv4 = cand
+                        break
+            if not uv4 or not os.path.isfile(profiles.host_path(uv4)):
+                raise RuntimeError("找不到 Keil UV4.exe；请在机型 profile.json 的 flash.uv4 指定")
+            project = str(payload.get("project") or flash_cfg.get("project") or "").strip()
+            if not project:
+                mdk = ntpath.dirname(ntpath.dirname(raw_axf))
+                stem = ntpath.splitext(ntpath.basename(raw_axf))[0]
+                project = ntpath.join(mdk, stem + ".uvprojx")
+            if not os.path.isfile(profiles.host_path(project)):
+                raise RuntimeError("Keil 工程不存在: %s" % project)
+            target = str(payload.get("target") or flash_cfg.get("target") or "").strip()
+            if not target:
+                try:
+                    with open(profiles.host_path(project), "r", encoding="utf-8-sig",
+                              errors="ignore") as f:
+                        m = re.search(r"<TargetName>([^<]+)", f.read())
+                        target = (m.group(1).strip() if m else "")
+                except OSError:
+                    target = ""
+            if not target:
+                raise RuntimeError("读不到 Keil TargetName；请在 flash.target 指定")
+            log = os.path.join(HERE, "runtime", "flash-%s.log" % time.strftime("%Y%m%d-%H%M%S"))
+            os.makedirs(os.path.dirname(log), exist_ok=True)
+            cmd = [uv4, "-f", project, "-t", target, "-j0", "-o", log]
+            return {"tool": "keil", "cmd": cmd, "log": log,
+                    "project": project, "target": target, "uv4": uv4}
+
+        if tool == "openocd":
+            conn = dict(inst.connection or {})
+            prof = dict(inst.profile or {})
+            iface = str(payload.get("iface") or conn.get("iface")
+                        or prof.get("interface") or "cmsis-dap.cfg")
+            target = profiles.resolve_target(
+                str(payload.get("target") or conn.get("target") or prof.get("target") or ""), HERE)
+            serial = str(payload.get("serial") or conn.get("serial") or "").strip()
+            paths = ocd.find_openocd(self.app.project, self.app.openocd_override)
+            if paths is None:
+                raise RuntimeError("找不到 OpenOCD")
+            iface_path = iface if os.path.isabs(iface) else os.path.join(
+                paths.scripts, "interface", iface)
+            if not os.path.isfile(iface_path):
+                raise RuntimeError("找不到 interface 配置: %s" % iface)
+            cmd = [paths.exe, "-s", paths.scripts, "-f", iface_path, "-f", target]
+            if serial:
+                cmd += ["-c", "adapter serial %s" % serial]
+            cmd += ["-c", 'program "%s" verify reset exit' % axf]
+            return {"tool": "openocd", "cmd": cmd, "log": "",
+                    "project": "", "target": target, "uv4": ""}
+
+        raise RuntimeError("不支持的烧录工具: %s" % tool)
+    def _remap_signals(self, inst: SourceInstance, ids: List[str]) -> List[str]:
+        """AXF 更新后按原 id 把采样通道映射到新符号表。"""
+        variables = {str(v.get("name") or v.get("id") or ""): v
+                     for v in ((inst.catalog or {}).get("variables") or [])}
+        out: List[Signal] = []
+        for sid in ids:
+            v = variables.get(str(sid))
+            if not v:
+                continue
+            merged = dict(v)
+            merged.update({"id": str(sid), "source": inst.id,
+                           "key": inst.id + "::" + str(sid)})
+            try:
+                out.append(Signal(merged))
+            except Exception:
+                continue
+        if out:
+            inst.signals = out
+        return [s.id for s in out]
+
+    def flash_source(self, source_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """烧录当前源对应的 AXF；可选重建符号表。
+
+        默认走 Keil UV4（N32G003 的 FLM/下载算法在 Keil 工程里）；也支持
+        ``flash.tool=openocd`` 的机型。烧录前会先断开该源释放 H7-TOOL。
+        """
+        inst = self.sources.get(str(source_id or ""))
+        if inst is None:
+            raise RuntimeError("未知输入源: %s" % source_id)
+        payload = dict(payload or {})
+        prof = dict(inst.profile or {})
+        src = dict(prof.get("source") or {})
+        raw_axf = str(payload.get("axf") or src.get("axf") or "").strip()
+        if not raw_axf:
+            raise RuntimeError("机型 %s 没有配置 AXF" % (inst.profile_id or inst.id))
+        axf = resolve_source_path(raw_axf)
+        if not os.path.isfile(axf):
+            raise RuntimeError("AXF 不存在: %s" % raw_axf)
+        pid = str(prof.get("id") or inst.profile_id or "")
+        if not pid:
+            raise RuntimeError("输入源没有绑定机型")
+        update_symbols = payload.get("update_symbols", True) is not False
+        flash_cfg = dict(prof.get("flash") or {})
+        tool = str(payload.get("tool") or flash_cfg.get("tool") or "keil").lower()
+        info = self._axf_modified(pid, raw_axf)
+        plan = self._flash_plan(inst, raw_axf, axf, tool, flash_cfg, payload)
+        if payload.get("dry_run"):
+            return {"ok": True, "dry_run": True, "plan": plan, "axf": raw_axf,
+                    "profile": pid, "modified": info}
+        if os.name != "nt" and tool == "keil":
+            raise RuntimeError("Keil 烧录需在 Windows 主机上运行 MotorScope")
+
+        old_ids = [str(x.id) for x in list(inst.signals)]
+        was_connected = bool(inst.connected)
+        if was_connected:
+            self.disconnect_source(inst.id, quiet=True)
+        t0 = time.time()
+        cwd = (os.path.dirname(profiles.host_path(plan["project"]))
+               if plan.get("project") else None)
+        log_path = plan.get("log") or ""
+        rc, log_text = -1, ""
+        # 与 Windows 端实际流程一致：UV4 -f 最多重试 3 次（TXLink/探针偶发失败）。
+        for attempt in range(1, 4):
+            if log_path and os.path.isfile(log_path):
+                try:
+                    os.remove(log_path)
+                except OSError:
+                    pass
+            try:
+                proc = subprocess.run(
+                    plan["cmd"], cwd=cwd or None,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, errors="replace", timeout=300)
+                rc = int(proc.returncode)
+                output = proc.stdout or ""
+            except subprocess.TimeoutExpired:
+                rc, output = -1, "烧录超时（300 秒）"
+            except Exception as exc:
+                rc, output = -1, "烧录进程启动失败: %s" % exc
+            log_text = output
+            if log_path and os.path.isfile(log_path):
+                try:
+                    raw = open(log_path, "rb").read()
+                    # Keil 日志是 GBK；先按 GBK 解，失败再退回 UTF-8。
+                    try:
+                        log_text = raw.decode("gbk", errors="replace")
+                    except Exception:
+                        log_text = raw.decode("utf-8", errors="replace")
+                except OSError:
+                    pass
+            if re.search(r"Verify Done|Verify OK", log_text, re.I):
+                break
+            if attempt < 3:
+                self.app.add_log("烧录第 %d 次未通过，3 秒后重试" % attempt)
+                time.sleep(3)
+        ok = bool(re.search(r"Verify Done|Verify OK", log_text, re.I))
+        if not ok:
+            if was_connected:
+                try:
+                    self.connect_source(inst.id, {})
+                except Exception:
+                    pass
+            raise RuntimeError("烧录失败（rc=%s）：%s" % (rc, (log_text or output)[-1200:]))
+
+        updated = False
+        if update_symbols:
+            try:
+                self.app.update_catalog_source({"profile": pid, "axf": raw_axf})
+                self._load_profile_for(inst)
+                restored = self._remap_signals(inst, old_ids)
+                updated = True
+                log_text += "\n[scope] 已更新符号表；恢复通道 %d 个" % len(restored)
+            except Exception as exc:
+                log_text += "\n[scope] 烧录成功，但更新符号表失败: %s" % exc
+
+        reconnected = False
+        if was_connected:
+            try:
+                self.connect_source(inst.id, {})
+                reconnected = True
+            except Exception as exc:
+                log_text += "\n[scope] 烧录成功，但重新连接失败: %s" % exc
+        self._save_workspace()
+        self.app.add_log("烧录完成: %s（%s，%.1fs）" % (
+            inst.label, "已更新符号" if updated else "未更新符号", time.time() - t0))
+        return {
+            "ok": True, "profile": pid, "axf": raw_axf,
+            "tool": plan.get("tool"), "returncode": rc,
+            "updated_symbols": updated, "reconnected": reconnected,
+            "seconds": round(time.time() - t0, 2),
+            "modified": info, "log": log_text[-6000:],
+            "source": inst.status(),
+        }
 
     def disconnect_all(self) -> Dict[str, Any]:
         for inst in list(self.sources.values()):
@@ -5750,6 +5973,8 @@ class Handler(BaseHTTPRequestHandler):
                     if action == "profile":
                         return self._json(self.app.manager.switch_profile(
                             sid, payload.get("profile") or payload.get("id") or ""))
+                    if action == "flash":
+                        return self._json(self.app.manager.flash_source(sid, payload))
                     return self._json({"ok": False, "error": "unknown source action"}, 404)
             if path in ("/api/connect", "/api/control/connect"):
                 return self._json(self.app.connect(payload))

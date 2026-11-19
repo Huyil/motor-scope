@@ -762,6 +762,8 @@ body.booting #app { pointer-events: none; }
 .machine-card .mc-btn { height: 20px; padding: 0 7px; font-size: 9px; border: 1px solid var(--line2); border-radius: 4px; background: rgba(8,14,26,.55); color: var(--muted); cursor: pointer; }
 .machine-card .mc-btn:hover { color: var(--text); border-color: #35507a; }
 .machine-card .mc-btn.write { color: var(--amber); border-color: rgba(245,158,11,.35); }
+.machine-card .mc-btn.flash { color: #7dd3fc; border-color: rgba(56,189,248,.35); }
+.machine-card .mc-btn.flash:hover { color: #e0f2fe; border-color: rgba(56,189,248,.6); }
 .machine-card .mc-btn.danger:hover { color: var(--red); border-color: rgba(251,77,103,.5); }
 .machine-card .mc-err { margin-top: 5px; font-size: 9px; color: var(--red); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .machine-card.add { display: flex; align-items: center; justify-content: center; color: var(--muted2); font-size: 11px; border-style: dashed; }

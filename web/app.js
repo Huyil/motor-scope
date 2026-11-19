@@ -4888,6 +4888,8 @@
         (src ? '<button class="mc-btn" data-mc-act="connect">' + (connected ? '断开' : '连接') + '</button>' : '') +
         (src ? '<button class="mc-btn" data-mc-act="toggle">' + (off ? '启用' : '关闭') + '</button>' : '') +
         (src && isCh906a(src) ? '<button class="mc-btn write" data-mc-act="write">写入</button>' : '') +
+        (src && src.kind === 'openocd' && prof && prof.source_axf
+          ? '<button class="mc-btn flash" data-mc-act="flash">烧录</button>' : '') +
         '<button class="mc-btn" data-mc-act="edit">编辑</button>' +
         (src && (S.sources || []).length > 1 ? '<button class="mc-btn danger" data-mc-act="remove">×</button>' : '') +
         '</div>' +
@@ -5270,6 +5272,77 @@
         if (e.key === 'Escape') { document.removeEventListener('keydown', onKey); done('cancel'); }
       });
     });
+  }
+
+  // 烧录确认：无论 AXF 是否更新都弹窗，由用户决定是否继续 + 是否更新符号。
+  function askFlash(info, src) {
+    return new Promise((resolve) => {
+      const overlay = document.createElement('div');
+      overlay.className = 'axf-modal';
+      const fmt = (sec) => (sec ? new Date(Number(sec) * 1000).toLocaleString() : '—');
+      const modified = !!(info && info.modified);
+      const prof = (info && info.profile) || {};
+      const name = (src && src.label) || prof.name || prof.id || '当前源';
+      const file = ((info && info.source) || {}).axf || '';
+      overlay.innerHTML = '<div class="axf-card">' +
+        '<div class="axf-head"><b>' + (modified ? 'AXF 已更新' : 'AXF 未更新') +
+        '</b><span>' + esc(name) + '</span></div>' +
+        '<div class="axf-body"><p>' +
+        (modified
+          ? 'AXF 文件比符号表新。继续烧录可同时重建符号表，避免地址错位。'
+          : 'AXF 没有变化。仍可继续烧录，或只更新符号表。') +
+        '</p>' +
+        '<div class="axf-row"><span>文件</span><code>' + esc(file) + '</code></div>' +
+        '<div class="axf-row"><span>符号生成</span><code>' + esc(fmt(info && info.axf_mtime)) + '</code></div>' +
+        '<div class="axf-row"><span>文件修改</span><code>' + esc(fmt(info && info.current_mtime)) + '</code></div>' +
+        '</div><div class="axf-foot">' +
+        '<button data-flash="cancel">取消</button>' +
+        '<button data-flash="only">只烧录</button>' +
+        '<button data-flash="update" class="primary">继续烧录并更新 AXF</button>' +
+        '</div></div>';
+      document.body.appendChild(overlay);
+      const done = (v) => { overlay.remove(); resolve(v); };
+      overlay.querySelector('[data-flash="cancel"]').onclick = () => done('cancel');
+      overlay.querySelector('[data-flash="only"]').onclick = () => done('only');
+      overlay.querySelector('[data-flash="update"]').onclick = () => done('update');
+      overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) done('cancel'); });
+      document.addEventListener('keydown', function onKey(e) {
+        if (e.key === 'Escape') { document.removeEventListener('keydown', onKey); done('cancel'); }
+      });
+    });
+  }
+
+  async function flashMachine(sid) {
+    const src = sourceInfo(sid);
+    if (!src) return;
+    const pid = String(src.profile || '');
+    let info = null;
+    try {
+      if (pid) info = await fetchJSON('/api/catalog/source?profile=' + encodeURIComponent(pid));
+    } catch (e) {
+      toast('读取 AXF 状态失败: ' + brief(e.message), 'err');
+      return;
+    }
+    const choice = await askFlash(info, src);
+    if (choice === 'cancel') return;
+    const update = choice === 'update';
+    toast('正在烧录 ' + (src.label || sid) + '…');
+    try {
+      const res = await post('/api/sources/' + encodeURIComponent(sid) + '/flash',
+        { update_symbols: update }, { timeout: 330000 });
+      if (res.updated_symbols) {
+        try { await loadCatalog(sid); } catch (e) { console.warn(e); }
+      }
+      await loadSources();
+      await refreshStatus();
+      S.machineCardKey = '';
+      renderSourceHeros();
+      toast('烧录完成' + (res.updated_symbols ? '，符号表已更新' : '') +
+        (res.reconnected ? '，已重新连接' : ''), 'ok');
+      if (res.log) console.info('[flash]', res.log);
+    } catch (e) {
+      toast('烧录失败: ' + brief(e.message), 'err');
+    }
   }
 
   async function connectOneSource(sid) {
@@ -9320,6 +9393,7 @@
       }
       if (act === 'toggle' && sid) { toggleSourceEnabled(sid); return; }
       if (act === 'write') { openCh906aPanel(); return; }
+      if (act === 'flash' && sid) { flashMachine(sid); return; }
       if (act === 'remove' && sid) { removeOneSource(sid); return; }
       if (act === 'edit') {
         if (sid) selectSource(sid).then(() => togglePanel('source'));
