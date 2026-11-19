@@ -331,6 +331,7 @@ body.booting #app { pointer-events: none; }
 .wave-row.dragging { opacity: .38; }
 .wave-name { font-family: var(--mono); font-size: 10px; color: #c7d7e8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wave-val { font-family: var(--mono); font-size: 10px; color: var(--cyan); text-align: right; }
+.wave-axis-tag.stale { color: var(--amber); border-color: rgba(245,158,11,.45); background: rgba(245,158,11,.08); }
 .wave-axis-tag { font-size: 8px; color: var(--muted2); border: 1px solid var(--line2); border-radius: 3px; padding: 0 3px; }
 .wave-viewers { font-size: 8px; color: var(--amber); border: 1px solid rgba(245,158,11,.35); border-radius: 3px; padding: 0 3px; white-space: nowrap; }
 .wave-row .sel-x { width: 14px; }
@@ -378,7 +379,8 @@ body.booting #app { pointer-events: none; }
 .sel-src-body { padding: 3px 5px 4px; }
 .sel-src-empty { padding: 6px; font-size: 9px; color: var(--muted2); text-align: center; }
 .wave-row.sel-row { cursor: pointer; }
-.wave-row.sel-row .wave-axis-tag { max-width: 52px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wave-row.sel-row .wave-axis-tag.stale { color: var(--amber); border-color: rgba(245,158,11,.45); background: rgba(245,158,11,.08); }
+.wave-axis-tag { max-width: 52px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sel-src .wg-empty { border: 0; }
 .custom-form { padding: 10px 4px 4px; }
 .custom-form .btn { width: 100%; margin-top: 4px; }

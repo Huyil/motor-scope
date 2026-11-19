@@ -1439,6 +1439,10 @@
       afterSignalsChanged();
       return;
     }
+    if (on && row.stale) {
+      toast('该信号在新 AXF 里不存在，已停用；请重新选择同名信号', 'err');
+      return;
+    }
     if (row.support && on) row.support = false;
     if (on) { row.writeOnly = false; row.monitor = true; }
     row[flag] = !!on;
@@ -2832,6 +2836,7 @@
               support: !!item.support,
               groupId: item.groupId || '',
               writeOnly: !!item.writeOnly,
+              stale: !!item.stale,
               watchOnly: !!item.watchOnly,
             });
             S.rows.set(row.id, row);
@@ -3112,6 +3117,7 @@
           step: s.step, axis: s.axis, type: s.type, float: !!s.float,
           table: !!s.table, plot: !!s.plot, support: !!s.support, groupId: s.groupId || '',
           writeOnly: !!s.writeOnly, monitor: !!s.monitor, configRole: s.configRole || '',
+          stale: !!s.stale,
         })),
         virtuals: S.virtuals.map((v) => ({
           id: v.id, arrayId: v.arrayId, name: v.name, sourceIds: v.sourceIds.slice(),
@@ -5747,6 +5753,13 @@
       tag.textContent = opts.tag;
       tag.title = opts.tagTitle || opts.tag;
       actions.append(tag);
+    }
+    if (row.stale) {
+      const st = document.createElement('span');
+      st.className = 'wave-axis-tag stale';
+      st.textContent = '旧信号';
+      st.title = '新 AXF 里找不到这个信号；已关闭表/波，历史仍保留';
+      actions.append(st);
     }
     const viewers = otherViewersFor(row.id);
     if (viewers.length) {
@@ -11095,11 +11108,19 @@
     for (const [id, row] of Array.from(S.rows.entries())) {
       const e = catalogEntryFor(id, row.name);
       if (e) {
+        row.stale = false;
         row.addr = e.addr >>> 0; row.size = e.size || row.size; row.signed = !!e.signed;
         row.bit = Array.isArray(e.bit) ? [Number(e.bit[0]), Number(e.bit[1])] : null;
         row.type = e.type || row.type; row.name = e.name || row.name;
       } else {
-        S.rows.delete(id);
+        // 新 AXF 里找不到：保留这一行，只关闭表/波（不再采样），
+        // 历史波形仍可看；不要直接从列表里删掉。
+        row.table = false;
+        row.plot = false;
+        row.support = false;
+        row.writeOnly = false;
+        row.monitor = true;
+        row.stale = true;
         missing++;
       }
     }
@@ -11125,7 +11146,9 @@
         (catalog.peripherals ? catalog.peripherals.length : 0) + ' 外设 · ' +
         stripStamp(catalog.meta.axf || '') + reg;
     }
-    if (missing) toast(missing + ' 个旧信号在新 AXF 里找不到，已移除', 'err');
+    if (missing) {
+      toast(missing + ' 个旧信号在新 AXF 里找不到，已关闭表/波（保留在列表）', 'err');
+    }
     if (note) toast(note, 'ok');
   }
 
