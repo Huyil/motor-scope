@@ -2721,6 +2721,25 @@ class SourceManager:
                     "project": "", "target": target, "uv4": ""}
 
         raise RuntimeError("不支持的烧录工具: %s" % tool)
+    def _build_plan(self, plan: Dict[str, Any]) -> Dict[str, Any]:
+        """Keil 编译命令（-b）；与烧录共用工程/Target。"""
+        if plan.get("tool") != "keil":
+            raise RuntimeError("只有 Keil 机型支持“编译后烧录”")
+        log = os.path.join(HERE, "runtime", "build-%s.log" % time.strftime("%Y%m%d-%H%M%S"))
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        return {"tool": "keil", "log": log, "project": plan.get("project", ""),
+                "target": plan.get("target", ""), "uv4": plan.get("uv4", ""),
+                "cmd": [plan["uv4"], "-b", plan["project"], "-t", plan.get("target", ""),
+                        "-j0", "-o", log]}
+
+    def _build_ok(self, rc: int, log: str) -> bool:
+        text = log or ""
+        if rc not in (0, 1):
+            return False
+        if re.search(r"Target not created|ERROR L|\bError\b|Build target .* failed", text, re.I):
+            return False
+        return bool(re.search(r"Program Size", text))
+
     def _remap_signals(self, inst: SourceInstance, ids: List[str]) -> List[str]:
         """AXF 更新后按原 id 把采样通道映射到新符号表。"""
         variables = {str(v.get("name") or v.get("id") or ""): v
@@ -2757,27 +2776,61 @@ class SourceManager:
         if not raw_axf:
             raise RuntimeError("机型 %s 没有配置 AXF" % (inst.profile_id or inst.id))
         axf = resolve_source_path(raw_axf)
-        if not os.path.isfile(axf):
-            raise RuntimeError("AXF 不存在: %s" % raw_axf)
         pid = str(prof.get("id") or inst.profile_id or "")
         if not pid:
             raise RuntimeError("输入源没有绑定机型")
+        do_build = payload.get("build") is True
         update_symbols = payload.get("update_symbols", True) is not False
         flash_cfg = dict(prof.get("flash") or {})
         tool = str(payload.get("tool") or flash_cfg.get("tool") or "keil").lower()
         info = self._axf_modified(pid, raw_axf)
         plan = self._flash_plan(inst, raw_axf, axf, tool, flash_cfg, payload)
         if payload.get("dry_run"):
-            return {"ok": True, "dry_run": True, "plan": plan, "axf": raw_axf,
-                    "profile": pid, "modified": info}
+            out = {"ok": True, "dry_run": True, "plan": plan, "axf": raw_axf,
+                   "profile": pid, "modified": info, "build": do_build}
+            if do_build:
+                out["build_plan"] = self._build_plan(plan)
+            return out
         if os.name != "nt" and tool == "keil":
             raise RuntimeError("Keil 烧录需在 Windows 主机上运行 MotorScope")
+        if not do_build and not os.path.isfile(axf):
+            raise RuntimeError("AXF 不存在: %s（可改选“编译后烧录”）" % raw_axf)
+
+        t0 = time.time()
+        build_text = ""
+        if do_build:
+            bcmd = self._build_plan(plan)
+            blog = bcmd.get("log") or ""
+            try:
+                bproc = subprocess.run(
+                    bcmd["cmd"], cwd=os.path.dirname(profiles.host_path(plan["project"])) or None,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, errors="replace", timeout=300)
+                brc = int(bproc.returncode)
+                build_text = bproc.stdout or ""
+            except subprocess.TimeoutExpired:
+                brc, build_text = -1, "编译超时（300 秒）"
+            except Exception as exc:
+                brc, build_text = -1, "编译进程启动失败: %s" % exc
+            if blog and os.path.isfile(blog):
+                try:
+                    raw = open(blog, "rb").read()
+                    try:
+                        build_text = raw.decode("gbk", errors="replace")
+                    except Exception:
+                        build_text = raw.decode("utf-8", errors="replace")
+                except OSError:
+                    pass
+            if not self._build_ok(brc, build_text):
+                raise RuntimeError("编译失败，已中止烧录（rc=%s）：%s"
+                                   % (brc, (build_text or "")[-1200:]))
+            if not os.path.isfile(axf):
+                raise RuntimeError("编译成功但找不到 AXF，已中止烧录: %s" % raw_axf)
 
         old_ids = [str(x.id) for x in list(inst.signals)]
         was_connected = bool(inst.connected)
         if was_connected:
             self.disconnect_source(inst.id, quiet=True)
-        t0 = time.time()
         cwd = (os.path.dirname(profiles.host_path(plan["project"]))
                if plan.get("project") else None)
         log_path = plan.get("log") or ""
@@ -2851,6 +2904,7 @@ class SourceManager:
             "tool": plan.get("tool"), "returncode": rc,
             "updated_symbols": updated, "reconnected": reconnected,
             "seconds": round(time.time() - t0, 2),
+            "built": do_build, "build_log": build_text[-4000:] if do_build else "",
             "modified": info, "log": log_text[-6000:],
             "source": inst.status(),
         }

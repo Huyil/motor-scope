@@ -5274,7 +5274,7 @@
     });
   }
 
-  // 烧录确认：无论 AXF 是否更新都弹窗，由用户决定是否继续 + 是否更新符号。
+  // 烧录确认：无论 AXF 是否更新都弹窗；可选“直接烧录 / 编译后烧录”。
   function askFlash(info, src) {
     return new Promise((resolve) => {
       const overlay = document.createElement('div');
@@ -5284,27 +5284,38 @@
       const prof = (info && info.profile) || {};
       const name = (src && src.label) || prof.name || prof.id || '当前源';
       const file = ((info && info.source) || {}).axf || '';
+      const axfOk = ((info && info.exists) || {}).axf !== false;
+      const hasProject = !!(prof.source_axf || file);
       overlay.innerHTML = '<div class="axf-card">' +
         '<div class="axf-head"><b>' + (modified ? 'AXF 已更新' : 'AXF 未更新') +
         '</b><span>' + esc(name) + '</span></div>' +
         '<div class="axf-body"><p>' +
         (modified
-          ? 'AXF 文件比符号表新。继续烧录可同时重建符号表，避免地址错位。'
-          : 'AXF 没有变化。仍可继续烧录，或只更新符号表。') +
+          ? 'AXF 文件比符号表新。烧录后可同时重建符号表，避免地址错位。'
+          : 'AXF 没有变化。仍可直接烧录，或先编译再烧录。') +
         '</p>' +
         '<div class="axf-row"><span>文件</span><code>' + esc(file) + '</code></div>' +
         '<div class="axf-row"><span>符号生成</span><code>' + esc(fmt(info && info.axf_mtime)) + '</code></div>' +
         '<div class="axf-row"><span>文件修改</span><code>' + esc(fmt(info && info.current_mtime)) + '</code></div>' +
+        (axfOk ? '' : '<div class="axf-row"><span>提示</span><code style="color:#fbbf24">AXF 不存在，请选择“编译后烧录”</code></div>') +
+        '<label class="axf-check"><input type="checkbox" id="flashUpdateSymbols" checked> 烧录后更新符号表</label>' +
         '</div><div class="axf-foot">' +
         '<button data-flash="cancel">取消</button>' +
-        '<button data-flash="only">只烧录</button>' +
-        '<button data-flash="update" class="primary">继续烧录并更新 AXF</button>' +
+        '<button data-flash="flash"' + (axfOk ? '' : ' disabled title="AXF 不存在"') + '>烧录</button>' +
+        '<button data-flash="build" class="primary"' + (hasProject ? '' : ' disabled') + '>编译后烧录</button>' +
         '</div></div>';
       document.body.appendChild(overlay);
-      const done = (v) => { overlay.remove(); resolve(v); };
+      const done = (mode) => {
+        const cb = overlay.querySelector('#flashUpdateSymbols');
+        const update = !cb || cb.checked;
+        overlay.remove();
+        resolve({ mode, update });
+      };
       overlay.querySelector('[data-flash="cancel"]').onclick = () => done('cancel');
-      overlay.querySelector('[data-flash="only"]').onclick = () => done('only');
-      overlay.querySelector('[data-flash="update"]').onclick = () => done('update');
+      const fb = overlay.querySelector('[data-flash="flash"]');
+      if (fb && !fb.disabled) fb.onclick = () => done('flash');
+      const bb = overlay.querySelector('[data-flash="build"]');
+      if (bb && !bb.disabled) bb.onclick = () => done('build');
       overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) done('cancel'); });
       document.addEventListener('keydown', function onKey(e) {
         if (e.key === 'Escape') { document.removeEventListener('keydown', onKey); done('cancel'); }
@@ -5324,12 +5335,12 @@
       return;
     }
     const choice = await askFlash(info, src);
-    if (choice === 'cancel') return;
-    const update = choice === 'update';
-    toast('正在烧录 ' + (src.label || sid) + '…');
+    if (!choice || choice.mode === 'cancel') return;
+    const doBuild = choice.mode === 'build';
+    toast((doBuild ? '正在编译并烧录 ' : '正在烧录 ') + (src.label || sid) + '…');
     try {
       const res = await post('/api/sources/' + encodeURIComponent(sid) + '/flash',
-        { update_symbols: update }, { timeout: 330000 });
+        { build: doBuild, update_symbols: choice.update }, { timeout: 330000 });
       if (res.updated_symbols) {
         try { await loadCatalog(sid); } catch (e) { console.warn(e); }
       }

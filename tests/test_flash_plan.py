@@ -48,6 +48,20 @@ class FlashPlanTest(unittest.TestCase):
         self.assertIn(self.project, plan["cmd"])
         self.assertTrue(plan["log"].endswith(".log"))
 
+    def test_build_command_and_result(self):
+        plan = self.mgr._flash_plan(
+            self.inst, self.axf, self.axf, "keil", {},
+            {"uv4": self.uv4, "project": self.project, "target": ""})
+        b = self.mgr._build_plan(plan)
+        self.assertIn("-b", b["cmd"])
+        self.assertNotIn("-f", b["cmd"])
+        self.assertIn(self.project, b["cmd"])
+        self.assertTrue(self.mgr._build_ok(0, "Program Size: Code=1234 RO-data=56"))
+        self.assertFalse(self.mgr._build_ok(0, "Target not created"))
+        self.assertFalse(self.mgr._build_ok(0, "ERROR L6218E: Undefined symbol"))
+        self.assertFalse(self.mgr._build_ok(2, "Program Size: Code=1"))
+        self.assertFalse(self.mgr._build_ok(0, "Build target 'N32G003' failed"))
+
     def test_axf_modified_detection(self):
         meta = {"meta": {"axf_mtime": int(os.path.getmtime(self.axf)) - 100,
                          "axf_size": os.path.getsize(self.axf)}}
