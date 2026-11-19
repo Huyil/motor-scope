@@ -5401,15 +5401,12 @@
         const res = await post('/api/sources/' + encodeURIComponent(sid) + '/build', {},
           { timeout: 330000 });
         setLog(res.log || '');
-        if (!res.ok) {
-          setStatus('编译失败' + (res.error ? '：' + res.error : ''), 'err');
-        } else {
-          setStatus('编译成功 · ' + new Date().toLocaleTimeString(), 'ok');
-        }
+        // 不在前端判断编译成功/失败：只展示 Keil 原始日志，由用户决定是否烧录。
         axfOk = res.axf_exists !== false;
         await refreshInfo();
+        setStatus('编译结束 · ' + new Date().toLocaleTimeString(), '');
       } catch (e) {
-        setStatus('编译失败：' + brief(e.message), 'err');
+        setStatus('编译请求异常：' + brief(e.message), 'err');
       } finally {
         setBusy('');
       }
@@ -5730,8 +5727,9 @@
     if (viewers.length) {
       const vw = document.createElement('span');
       vw.className = 'wave-viewers';
-      vw.textContent = '其他端 ' + viewers.length;
-      vw.title = viewers.map((p) => p.label || ('客户端 ' + p.no)).join('、') + ' 正在查看';
+      vw.textContent = '其他窗口 ' + viewers.length;
+      vw.title = viewers.map((p) => p.label || ('客户端 ' + p.no)).join('、') +
+        ' 正在查看同一信号（只同步视图，不影响采样；关闭多余窗口后自动消失）';
       actions.append(vw);
     }
     const rm = document.createElement('button');
