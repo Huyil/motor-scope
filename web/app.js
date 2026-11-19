@@ -216,7 +216,6 @@
       view: 'list',
       search: '',
       // “已选择”页：按源汇总（默认）或沿用波形分组；selSource='' 表示全部源
-      selView: 'source',
       selSource: '',
       openGroups: new Set(['motor', 'adc', 'sys', '__custom']),
       openNodes: new Set(['g:motor', 'g:adc', 'g:sys']),
@@ -593,6 +592,32 @@
     }
     if (!S.activeSource || !sourceInfo(S.activeSource)) {
       S.activeSource = S.primarySource || (S.sources[0] && S.sources[0].id) || 'default';
+    }
+    // 源被删除/替换后，旧标签页里的行还带着旧 source id：把未知源的行
+    // 迁到当前源，避免继续拿 n32g003 去下发配置/读值。
+    let movedRows = 0;
+    const validSids = new Set((S.sources || []).map((x) => String(x.id)));
+    const fallback = String(S.activeSource || S.primarySource || '');
+    if (S.rows.size && validSids.size && fallback && validSids.has(fallback)) {
+      for (const row of Array.from(S.rows.values())) {
+        if (row.kind === 'virtual') continue;
+        const sid = String(row.source || '');
+        if (sid && validSids.has(sid)) continue;
+        const localId = row.localId || String(row.id).split('::').slice(1).join('::');
+        if (!localId) continue;
+        const nid = srcKey(localId, fallback);
+        if (nid === row.id) continue;
+        S.rows.delete(row.id);
+        row.id = nid; row.key = nid; row.source = fallback;
+        S.rows.set(nid, row);
+        movedRows += 1;
+      }
+      if (movedRows) {
+        try { syncChannels(); } catch (e) { console.warn(e); }
+        try { renderSelected(); } catch (e) { console.warn(e); }
+        try { renderLegend(); } catch (e) { console.warn(e); }
+        S.dirty = true;
+      }
     }
     renderSourceHeros();
     renderSourceChips();
@@ -5759,35 +5784,12 @@
   function renderSelectedToolbar() {
     const box = D.selToolbar;
     if (!box) return;
-    const mode = S.ui.selView === 'group' ? 'group' : 'source';
     box.innerHTML = '';
-    const seg = document.createElement('div');
-    seg.className = 'sel-mode';
-    seg.setAttribute('role', 'group');
-    seg.setAttribute('aria-label', '已选择视图');
-    for (const [id, label, tip] of [
-      ['source', '按源', '按输入源汇总所有已选择信号（默认）'],
-      ['group', '按分组', '按波形分组 / 坐标轴查看，可拖动行合并'],
-    ]) {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = id === mode ? 'active' : '';
-      b.textContent = label;
-      b.title = tip;
-      b.setAttribute('aria-pressed', id === mode ? 'true' : 'false');
-      b.addEventListener('click', () => {
-        if (S.ui.selView === id) return;
-        S.ui.selView = id;
-        renderCatalog();
-      });
-      seg.append(b);
-    }
     const hint = document.createElement('span');
     hint.className = 'sel-hint';
-    hint.textContent = mode === 'group'
-      ? '拖动行 = 同一坐标轴 · 表/波决定本端显示'
-      : '所有源同页 · 表/波/写逐行开关';
-    box.append(seg, hint);
+    hint.textContent = '默认按源 · 拖到分组 = 共享坐标轴 · 表/波/写逐行开关';
+    hint.title = '所有源的已选择信号在同一页；点“+ 分组”新建分组，把行拖进去共享坐标轴';
+    box.append(hint);
   }
 
   function buildSelectedTop(all, ordered, filterSid, pool) {
@@ -5812,14 +5814,9 @@
     add.type = 'button';
     add.className = 'mini';
     add.textContent = '+ 分组';
-    add.title = '新建共享坐标轴分组；在按源视图下会自动切到按分组';
+    add.title = '新建共享坐标轴分组；把左侧的行拖进去即可合并';
     add.addEventListener('click', () => {
-      const before = S.wave.groups.length;
       addWaveGroup();
-      if (S.wave.groups.length > before && S.ui.selView !== 'group') {
-        S.ui.selView = 'group';
-        renderCatalog();
-      }
     });
     actions.append(add);
     const share = document.createElement('button');
@@ -5849,8 +5846,6 @@
     }
     if (S.ui.selSource && !counts.has(String(S.ui.selSource))) S.ui.selSource = '';
     const filterSid = String(S.ui.selSource || '');
-    // 兼容旧存档/外部快照里的值
-    const mode = S.ui.selView === 'group' ? 'group' : 'source';
     const pool = filterSid ? all.filter((row) => rowGroupSource(row) === filterSid) : all;
     const visible = q ? pool.filter((row) => selectedRowMatches(row, q)) : pool;
 
@@ -5869,8 +5864,7 @@
       body.appendChild(empty);
       return;
     }
-    if (mode === 'group') renderSelectedByGroup(body, visible, filterSid, q);
-    else renderSelectedBySource(body, visible, ordered);
+    renderSelectedUnified(body, visible, ordered, filterSid, q);
     if (S.samples.length) refreshLiveValues();
   }
 
@@ -5932,24 +5926,54 @@
       for (const row of list) {
         inner.appendChild(selectedRowElement(row, {
           plainName: true,
+          draggable: true,
           tag: waveGroupLabel(row.groupId),
-          tagTitle: '波形分组：' + waveGroupLabel(row.groupId),
+          tagTitle: '波形分组：' + waveGroupLabel(row.groupId) + '（拖到分组可共享坐标轴）',
         }));
+      }
+      // 拖回源分组 = 回到默认分组
+      const markOver = (on) => { box.classList.toggle('drop-over', on); };
+      for (const zone of [head, inner]) {
+        zone.addEventListener('dragover', (e) => {
+          e.preventDefault(); e.dataTransfer.dropEffect = 'move'; markOver(true);
+        });
+        zone.addEventListener('dragleave', (e) => {
+          if (!zone.contains(e.relatedTarget)) markOver(false);
+        });
+        zone.addEventListener('drop', (e) => {
+          e.preventDefault(); markOver(false);
+          const id = e.dataTransfer.getData('text/plain');
+          if (id) assignWaveGroup(id, 'default');
+        });
       }
       box.append(head, inner);
       body.appendChild(box);
     }
   }
 
-  function renderSelectedByGroup(body, rows, filterSid, q) {
+  function renderSelectedUnified(body, rows, ordered, filterSid, q) {
     renderRemoteLayouts(body);
-    let shown = 0;
-    for (const g of S.wave.groups) {
-      const inGroup = rows.filter((row) => (row.groupId || 'default') === g.id);
-      const nameHit = !!q && String(g.name || '').toLowerCase().includes(q);
-      // 有搜索/源过滤时，空分组不再占位
-      if ((q || filterSid) && !inGroup.length && !nameHit) continue;
-      shown++;
+    const custom = (S.wave.groups || []).filter((g) => g.id !== 'default');
+    const customIds = new Set(custom.map((g) => String(g.id)));
+    // 先渲染显式分组（可跨源共享坐标轴）
+    for (const g of custom) {
+      const inGroup = rows.filter((row) => String(row.groupId || '') === String(g.id));
+      renderGroupSection(body, g, inGroup);
+    }
+    // 其余行仍按输入源分节（默认视图）
+    const rest = rows.filter((row) => !customIds.has(String(row.groupId || 'default')));
+    if (rest.length) renderSelectedBySource(body, rest, ordered);
+    if (!rows.length) {
+      const empty = document.createElement('div');
+      empty.className = 'cat-empty muted';
+      empty.textContent = q ? '没有匹配的已选择项' : '还没有已选择信号';
+      body.appendChild(empty);
+    }
+    if (S.samples.length) refreshLiveValues();
+  }
+
+  function renderGroupSection(body, g, inGroup) {
+    {
       const box = document.createElement('div');
       box.className = 'wave-group' + (g.visible === false ? ' off' : '');
       box.dataset.group = g.id;
@@ -6008,13 +6032,6 @@
       box.append(head, inner);
       body.appendChild(box);
     }
-    if (!shown) {
-      const empty = document.createElement('div');
-      empty.className = 'cat-empty muted';
-      empty.textContent = q ? '没有匹配的已选择项' : '还没有已选择信号；在变量/外设行点“表/波”加入';
-      body.appendChild(empty);
-    }
-    if (S.samples.length) refreshLiveValues();
   }
 
   function matchText(parts, q) {
