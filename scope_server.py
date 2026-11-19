@@ -58,6 +58,9 @@ from record_cache import RecordCache
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DEFAULT = os.path.abspath(os.path.join(HERE, "..", ".."))
 WORKSPACE_PATH = os.path.join(HERE, "runtime", "workspace.json")
+
+# 编译/烧录串行化：避免双击或两个标签页同时开 UV4 抢 H7-TOOL。
+FLASH_LOCK = threading.Lock()
 WEB_DIR = os.path.join(HERE, "web")
 SIGNALS_JSON = os.path.join(HERE, "signals.json")
 PROFILES_DIR = os.path.join(HERE, "profiles")
@@ -2690,11 +2693,12 @@ class SourceManager:
                         target = (m.group(1).strip() if m else "")
                 except OSError:
                     target = ""
-            if not target:
-                raise RuntimeError("读不到 Keil TargetName；请在 flash.target 指定")
             log = os.path.join(HERE, "runtime", "flash-%s.log" % time.strftime("%Y%m%d-%H%M%S"))
             os.makedirs(os.path.dirname(log), exist_ok=True)
-            cmd = [uv4, "-f", project, "-t", target, "-j0", "-o", log]
+            cmd = [uv4, "-f", project]
+            if target:
+                cmd += ["-t", target]
+            cmd += ["-j0", "-o", log]
             return {"tool": "keil", "cmd": cmd, "log": log,
                     "project": project, "target": target, "uv4": uv4}
 
@@ -2727,10 +2731,13 @@ class SourceManager:
             raise RuntimeError("只有 Keil 机型支持“编译后烧录”")
         log = os.path.join(HERE, "runtime", "build-%s.log" % time.strftime("%Y%m%d-%H%M%S"))
         os.makedirs(os.path.dirname(log), exist_ok=True)
+        cmd = [plan["uv4"], "-b", plan["project"]]
+        if plan.get("target"):
+            cmd += ["-t", plan["target"]]
+        cmd += ["-j0", "-o", log]
         return {"tool": "keil", "log": log, "project": plan.get("project", ""),
                 "target": plan.get("target", ""), "uv4": plan.get("uv4", ""),
-                "cmd": [plan["uv4"], "-b", plan["project"], "-t", plan.get("target", ""),
-                        "-j0", "-o", log]}
+                "cmd": cmd}
 
     def _build_ok(self, rc: int, log: str) -> bool:
         text = log or ""
@@ -2759,6 +2766,112 @@ class SourceManager:
         if out:
             inst.signals = out
         return [s.id for s in out]
+
+    def update_flash_config(self, source_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """保存机型自己的 Keil 工程 / Target / 产物名（供烧录对话框编辑）。"""
+        import ntpath
+        inst = self.sources.get(str(source_id or ""))
+        if inst is None:
+            raise RuntimeError("未知输入源: %s" % source_id)
+        payload = dict(payload or {})
+        prof = dict(inst.profile or {})
+        flash = dict(prof.get("flash") or {})
+        project = str(payload.get("project") or flash.get("project") or "").strip()
+        if not project:
+            derive = str((prof.get("source") or {}).get("axf") or "")
+            if derive:
+                project = ntpath.join(ntpath.dirname(ntpath.dirname(derive)),
+                                      ntpath.splitext(ntpath.basename(derive))[0] + ".uvprojx")
+        if not project or not os.path.isfile(resolve_source_path(project)):
+            raise RuntimeError("Keil 工程不存在: %s" % (project or "?"))
+        target = str(payload.get("target") if payload.get("target") is not None
+                     else flash.get("target") or "").strip()
+        artifact = str(payload.get("artifact") or flash.get("artifact") or "").strip()
+        raw_axf = str(payload.get("axf") or "").strip()
+        src = dict(prof.get("source") or {})
+        if raw_axf:
+            axf = raw_axf
+            artifact = ntpath.basename(raw_axf)
+        elif artifact and ("/" in artifact or "\\" in artifact):
+            axf = artifact
+            artifact = ntpath.basename(artifact)
+        else:
+            name = artifact or ntpath.splitext(ntpath.basename(project))[0]
+            if not name.lower().endswith(".axf"):
+                name += ".axf"
+            artifact = name
+            axf = ntpath.join(ntpath.dirname(project), "Objects", name)
+        src["axf"] = axf
+        prof["source"] = src
+        flash.update({"tool": "keil", "project": project, "target": target,
+                      "artifact": artifact})
+        if payload.get("uv4"):
+            flash["uv4"] = str(payload["uv4"]).strip()
+        prof["flash"] = flash
+        profiles.write_profile(prof, self.app.profiles_root)
+        self._load_profile_for(inst)
+        self._save_workspace()
+        self.app.add_log("更新烧录配置: %s（%s）" % (inst.label, project))
+        return {"ok": True, "profile": inst.profile_id, "axf": axf,
+                "flash": flash, "source": src}
+
+    def build_source(self, source_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """只编译，不烧录；可反复调用。编译结果原样返回给 UI。"""
+        inst = self.sources.get(str(source_id or ""))
+        if inst is None:
+            raise RuntimeError("未知输入源: %s" % source_id)
+        payload = dict(payload or {})
+        prof = dict(inst.profile or {})
+        src = dict(prof.get("source") or {})
+        raw_axf = str(payload.get("axf") or src.get("axf") or "").strip()
+        if not raw_axf:
+            raise RuntimeError("机型 %s 没有配置 AXF" % (inst.profile_id or inst.id))
+        axf = resolve_source_path(raw_axf)
+        pid = str(prof.get("id") or inst.profile_id or "")
+        flash_cfg = dict(prof.get("flash") or {})
+        tool = str(payload.get("tool") or flash_cfg.get("tool") or "keil").lower()
+        plan = self._flash_plan(inst, raw_axf, axf, tool, flash_cfg, payload)
+        bplan = self._build_plan(plan)
+        if payload.get("dry_run"):
+            return {"ok": True, "dry_run": True, "build_plan": bplan,
+                    "axf": raw_axf, "profile": pid}
+        if os.name != "nt" and tool == "keil":
+            raise RuntimeError("Keil 编译需在 Windows 主机上运行 MotorScope")
+        t0 = time.time()
+        log_path = bplan.get("log") or ""
+        try:
+            with FLASH_LOCK:
+                proc = subprocess.run(
+                    bplan["cmd"], cwd=os.path.dirname(profiles.host_path(plan["project"])) or None,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, errors="replace", timeout=300)
+            rc = int(proc.returncode)
+            log_text = proc.stdout or ""
+        except subprocess.TimeoutExpired:
+            rc, log_text = -1, "编译超时（300 秒）"
+        except Exception as exc:
+            rc, log_text = -1, "编译进程启动失败: %s" % exc
+        if log_path and os.path.isfile(log_path):
+            try:
+                raw = open(log_path, "rb").read()
+                try:
+                    log_text = raw.decode("gbk", errors="replace")
+                except Exception:
+                    log_text = raw.decode("utf-8", errors="replace")
+            except OSError:
+                pass
+        ok = self._build_ok(rc, log_text)
+        exists = os.path.isfile(axf)
+        modified = self._axf_modified(pid, raw_axf) if exists else {"modified": False}
+        self.app.add_log("编译%s: %s（%.1fs）" % (
+            "成功" if ok else "失败", inst.label, time.time() - t0))
+        return {
+            "ok": ok, "profile": pid, "axf": raw_axf,
+            "returncode": rc, "seconds": round(time.time() - t0, 2),
+            "axf_exists": exists, "modified": modified,
+            "error": "" if ok else "编译失败",
+            "log": log_text[-6000:],
+        }
 
     def flash_source(self, source_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         """烧录当前源对应的 AXF；可选重建符号表。
@@ -2791,6 +2904,8 @@ class SourceManager:
             if do_build:
                 out["build_plan"] = self._build_plan(plan)
             return out
+        if payload.get("confirm") is not True:
+            raise RuntimeError("烧录需要显式 confirm=true（防误触）")
         if os.name != "nt" and tool == "keil":
             raise RuntimeError("Keil 烧录需在 Windows 主机上运行 MotorScope")
         if not do_build and not os.path.isfile(axf):
@@ -2802,10 +2917,11 @@ class SourceManager:
             bcmd = self._build_plan(plan)
             blog = bcmd.get("log") or ""
             try:
-                bproc = subprocess.run(
-                    bcmd["cmd"], cwd=os.path.dirname(profiles.host_path(plan["project"])) or None,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, errors="replace", timeout=300)
+                with FLASH_LOCK:
+                    bproc = subprocess.run(
+                        bcmd["cmd"], cwd=os.path.dirname(profiles.host_path(plan["project"])) or None,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, errors="replace", timeout=300)
                 brc = int(bproc.returncode)
                 build_text = bproc.stdout or ""
             except subprocess.TimeoutExpired:
@@ -2843,10 +2959,11 @@ class SourceManager:
                 except OSError:
                     pass
             try:
-                proc = subprocess.run(
-                    plan["cmd"], cwd=cwd or None,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, errors="replace", timeout=300)
+                with FLASH_LOCK:
+                    proc = subprocess.run(
+                        plan["cmd"], cwd=cwd or None,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, errors="replace", timeout=300)
                 rc = int(proc.returncode)
                 output = proc.stdout or ""
             except subprocess.TimeoutExpired:
@@ -6027,7 +6144,12 @@ class Handler(BaseHTTPRequestHandler):
                     if action == "profile":
                         return self._json(self.app.manager.switch_profile(
                             sid, payload.get("profile") or payload.get("id") or ""))
-                    if action == "flash":
+                    sub = parts[4] if len(parts) >= 5 else ""
+                    if action == "flash" and sub == "config":
+                        return self._json(self.app.manager.update_flash_config(sid, payload))
+                    if action == "build":
+                        return self._json(self.app.manager.build_source(sid, payload))
+                    if action == "flash" and not sub:
                         return self._json(self.app.manager.flash_source(sid, payload))
                     return self._json({"ok": False, "error": "unknown source action"}, 404)
             if path in ("/api/connect", "/api/control/connect"):

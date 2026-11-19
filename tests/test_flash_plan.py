@@ -28,9 +28,10 @@ class FlashPlanTest(unittest.TestCase):
             f.write(b"AXF" * 10)
         self.mgr = scope_server.SourceManager.__new__(scope_server.SourceManager)
         self.mgr.app = SimpleNamespace(project=self.tmp, openocd_override=None,
-                                       profiles_root=self.root)
+                                       profiles_root=self.root,
+                                       add_log=lambda *a, **k: None)
         self.inst = SimpleNamespace(
-            id="dr2108", profile_id="DR2108", connection={},
+            id="dr2108", label="DR2108", profile_id="DR2108", connection={},
             profile={"id": "DR2108", "source": {"axf": self.axf}})
 
     def tearDown(self):
@@ -47,6 +48,27 @@ class FlashPlanTest(unittest.TestCase):
         self.assertIn("-j0", plan["cmd"])
         self.assertIn(self.project, plan["cmd"])
         self.assertTrue(plan["log"].endswith(".log"))
+
+    def test_update_flash_config_writes_profile(self):
+        prof = {"id": "DR2108", "name": "DR2108",
+                "source": {"axf": self.axf}, "flash": {"tool": "keil"}}
+        with open(os.path.join(self.root, "DR2108", "profile.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(prof, f)
+        self.mgr.sources = {"dr2108": self.inst}
+        self.mgr.primary_id = "dr2108"
+        self.mgr.workspace_path = os.path.join(self.tmp, "workspace.json")
+        self.mgr.fusion_rate = 20.0
+        out = self.mgr.update_flash_config("dr2108", {
+            "project": self.project, "artifact": "foo", "target": "N32G003"})
+        self.assertTrue(out["ok"])
+        self.assertIn("Objects", out["axf"])
+        self.assertTrue(out["axf"].endswith("foo.axf"))
+        saved = json.load(open(os.path.join(self.root, "DR2108", "profile.json"),
+                              encoding="utf-8"))
+        self.assertEqual(saved["flash"]["project"], self.project)
+        self.assertEqual(saved["flash"]["artifact"], "foo.axf")
+        self.assertEqual(saved["source"]["axf"], out["axf"])
 
     def test_build_command_and_result(self):
         plan = self.mgr._flash_plan(

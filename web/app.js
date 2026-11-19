@@ -80,7 +80,8 @@
       clearTimeout(timer);
     }
   }
-  const post = (url, body) => fetchJSON(url, {
+  const post = (url, body, opts = {}) => fetchJSON(url, {
+    ...opts,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body || {}),
@@ -5274,53 +5275,174 @@
     });
   }
 
-  // 烧录确认：无论 AXF 是否更新都弹窗；可选“直接烧录 / 编译后烧录”。
-  function askFlash(info, src) {
-    return new Promise((resolve) => {
-      const overlay = document.createElement('div');
-      overlay.className = 'axf-modal';
-      const fmt = (sec) => (sec ? new Date(Number(sec) * 1000).toLocaleString() : '—');
-      const modified = !!(info && info.modified);
-      const prof = (info && info.profile) || {};
-      const name = (src && src.label) || prof.name || prof.id || '当前源';
-      const file = ((info && info.source) || {}).axf || '';
-      const axfOk = ((info && info.exists) || {}).axf !== false;
-      const hasProject = !!(prof.source_axf || file);
-      overlay.innerHTML = '<div class="axf-card">' +
-        '<div class="axf-head"><b>' + (modified ? 'AXF 已更新' : 'AXF 未更新') +
-        '</b><span>' + esc(name) + '</span></div>' +
-        '<div class="axf-body"><p>' +
-        (modified
-          ? 'AXF 文件比符号表新。烧录后可同时重建符号表，避免地址错位。'
-          : 'AXF 没有变化。仍可直接烧录，或先编译再烧录。') +
-        '</p>' +
-        '<div class="axf-row"><span>文件</span><code>' + esc(file) + '</code></div>' +
-        '<div class="axf-row"><span>符号生成</span><code>' + esc(fmt(info && info.axf_mtime)) + '</code></div>' +
-        '<div class="axf-row"><span>文件修改</span><code>' + esc(fmt(info && info.current_mtime)) + '</code></div>' +
-        (axfOk ? '' : '<div class="axf-row"><span>提示</span><code style="color:#fbbf24">AXF 不存在，请选择“编译后烧录”</code></div>') +
-        '<label class="axf-check"><input type="checkbox" id="flashUpdateSymbols" checked> 烧录后更新符号表</label>' +
-        '</div><div class="axf-foot">' +
-        '<button data-flash="cancel">取消</button>' +
-        '<button data-flash="flash"' + (axfOk ? '' : ' disabled title="AXF 不存在"') + '>烧录</button>' +
-        '<button data-flash="build" class="primary"' + (hasProject ? '' : ' disabled') + '>编译后烧录</button>' +
-        '</div></div>';
-      document.body.appendChild(overlay);
-      const done = (mode) => {
-        const cb = overlay.querySelector('#flashUpdateSymbols');
-        const update = !cb || cb.checked;
-        overlay.remove();
-        resolve({ mode, update });
-      };
-      overlay.querySelector('[data-flash="cancel"]').onclick = () => done('cancel');
-      const fb = overlay.querySelector('[data-flash="flash"]');
-      if (fb && !fb.disabled) fb.onclick = () => done('flash');
-      const bb = overlay.querySelector('[data-flash="build"]');
-      if (bb && !bb.disabled) bb.onclick = () => done('build');
-      overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) done('cancel'); });
-      document.addEventListener('keydown', function onKey(e) {
-        if (e.key === 'Escape') { document.removeEventListener('keydown', onKey); done('cancel'); }
-      });
+  // 烧录对话框：编译和烧录是两个独立按钮，编译可反复按。
+  function openFlashDialog(sid, info, src) {
+    const overlay = document.createElement('div');
+    overlay.className = 'axf-modal';
+    const fmt = (sec) => (sec ? new Date(Number(sec) * 1000).toLocaleString() : '—');
+    const prof = (info && info.profile) || {};
+    const name = (src && src.label) || prof.name || prof.id || '当前源';
+    const pid = String((src && src.profile) || prof.id || '');
+    const file = ((info && info.source) || {}).axf || '';
+    const flashCfg = (prof && prof.flash) || {};
+    const baseName = String(file).split(/[\\/]/).pop() || '';
+    const projectVal = flashCfg.project || '';
+    const artifactVal = flashCfg.artifact || baseName || '';
+    const targetVal = flashCfg.target || '';
+    let axfOk = ((info && info.exists) || {}).axf !== false;
+    let modified = !!(info && info.modified);
+    overlay.innerHTML = '<div class="axf-card">' +
+      '<div class="axf-head"><b id="flashTitle">' + (modified ? 'AXF 已更新' : 'AXF 未更新') +
+      '</b><span>' + esc(name) + '</span></div>' +
+      '<div class="axf-body"><p id="flashHint">' +
+      (modified
+        ? 'AXF 文件比符号表新。可以先编译，再烧录并更新符号表。'
+        : 'AXF 没有变化。可以直接烧录，也可以先编译再烧录。') +
+      '</p>' +
+      '<div class="axf-row"><span>文件</span><code id="flashFile">' + esc(file) + '</code></div>' +
+      '<div class="axf-row"><span>工程</span><input id="flashProject" class="axf-input" value="' + esc(projectVal) + '" placeholder="D:\\...\\LA24020.uvprojx"></div>' +
+      '<div class="axf-row"><span>产物名</span><input id="flashArtifact" class="axf-input" value="' + esc(artifactVal) + '" placeholder="LA24020.axf"></div>' +
+      '<div class="axf-row"><span>Target</span><input id="flashTarget" class="axf-input" value="' + esc(targetVal) + '" placeholder="留空 = 工程默认"></div>' +
+      '<div class="axf-row"><span></span><button type="button" class="axf-save" id="flashSave">保存路径</button></div>' +
+      '<div class="axf-row"><span>符号生成</span><code id="flashSymTime">' + esc(fmt(info && info.axf_mtime)) + '</code></div>' +
+      '<div class="axf-row"><span>文件修改</span><code id="flashModTime">' + esc(fmt(info && info.current_mtime)) + '</code></div>' +
+      '<label class="axf-check"><input type="checkbox" id="flashUpdateSymbols" checked> 烧录后更新符号表</label>' +
+      '<div class="axf-status" id="flashStatus"></div>' +
+      '<pre class="axf-log hidden" id="flashLog"></pre>' +
+      '</div><div class="axf-foot">' +
+      '<button data-flash="cancel">取消</button>' +
+      '<button data-flash="build">编译</button>' +
+      '<button data-flash="flash" class="primary">烧录</button>' +
+      '</div></div>';
+    document.body.appendChild(overlay);
+    const q = (sel) => overlay.querySelector(sel);
+    const statusEl = q('#flashStatus');
+    const logEl = q('#flashLog');
+    const buildBtn = q('[data-flash="build"]');
+    const flashBtn = q('[data-flash="flash"]');
+    const saveBtn = q('#flashSave');
+    let busy = '';
+    const close = () => overlay.remove();
+    const setStatus = (text, cls) => {
+      statusEl.textContent = text || '';
+      statusEl.className = 'axf-status' + (cls ? ' ' + cls : '');
+    };
+    const setLog = (text) => {
+      if (!text) { logEl.classList.add('hidden'); logEl.textContent = ''; return; }
+      logEl.textContent = text;
+      logEl.classList.remove('hidden');
+      logEl.scrollTop = logEl.scrollHeight;
+    };
+    const setBusy = (mode) => {
+      busy = mode;
+      buildBtn.disabled = !!mode;
+      flashBtn.disabled = !!mode || !axfOk;
+      buildBtn.textContent = mode === 'build' ? '编译中…' : '编译';
+      flashBtn.textContent = mode === 'flash' ? '烧录中…' : '烧录';
+      if (saveBtn) {
+        saveBtn.disabled = !!mode;
+        saveBtn.textContent = mode === 'save' ? '保存中…' : '保存路径';
+      }
+    };
+    const refreshInfo = async () => {
+      if (!pid) return;
+      try {
+        const ni = await fetchJSON('/api/catalog/source?profile=' + encodeURIComponent(pid));
+        modified = !!(ni && ni.modified);
+        axfOk = ((ni && ni.exists) || {}).axf !== false;
+        q('#flashTitle').textContent = modified ? 'AXF 已更新' : 'AXF 未更新';
+        q('#flashSymTime').textContent = fmt(ni && ni.axf_mtime);
+        q('#flashModTime').textContent = fmt(ni && ni.current_mtime);
+        q('#flashFile').textContent = ((ni && ni.source) || {}).axf || file;
+        if (!busy) flashBtn.disabled = !axfOk;
+      } catch (e) { console.warn('刷新 AXF 状态失败', e); }
+    };
+    const projectEl = q('#flashProject');
+    const artifactEl = q('#flashArtifact');
+    const targetEl = q('#flashTarget');
+    const savePaths = async () => {
+      const project = projectEl.value.trim();
+      if (!project) throw new Error('请先填写 uvprojx 路径');
+      const res = await post('/api/sources/' + encodeURIComponent(sid) + '/flash/config',
+        { project, artifact: artifactEl.value.trim(), target: targetEl.value.trim() },
+        { timeout: 30000 });
+      q('#flashFile').textContent = res.axf || '';
+      if (res.flash) {
+        artifactEl.value = res.flash.artifact || artifactEl.value;
+        targetEl.value = res.flash.target || '';
+      }
+      return res;
+    };
+    q('#flashSave').onclick = async () => {
+      if (busy) return;
+      setBusy('save');
+      try {
+        await savePaths();
+        setStatus('路径已保存', 'ok');
+        await refreshInfo();
+      } catch (e) {
+        setStatus('保存失败：' + brief(e.message), 'err');
+      } finally {
+        setBusy('');
+      }
+    };
+    q('[data-flash="cancel"]').onclick = () => { if (!busy) close(); };
+    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay && !busy) close(); });
+    document.addEventListener('keydown', function onKey(e) {
+      if (e.key === 'Escape' && !busy) { document.removeEventListener('keydown', onKey); close(); }
     });
+    buildBtn.onclick = async () => {
+      if (busy) return;
+      setBusy('build');
+      setStatus('编译中…');
+      setLog('');
+      try {
+        await savePaths();
+        const res = await post('/api/sources/' + encodeURIComponent(sid) + '/build', {},
+          { timeout: 330000 });
+        setLog(res.log || '');
+        if (!res.ok) {
+          setStatus('编译失败' + (res.error ? '：' + res.error : ''), 'err');
+        } else {
+          setStatus('编译成功 · ' + new Date().toLocaleTimeString(), 'ok');
+        }
+        axfOk = res.axf_exists !== false;
+        await refreshInfo();
+      } catch (e) {
+        setStatus('编译失败：' + brief(e.message), 'err');
+      } finally {
+        setBusy('');
+      }
+    };
+    flashBtn.onclick = async () => {
+      if (busy || !axfOk) return;
+      setBusy('flash');
+      setStatus('烧录中…');
+      setLog('');
+      try {
+        await savePaths();
+        const res = await post('/api/sources/' + encodeURIComponent(sid) + '/flash',
+          { update_symbols: q('#flashUpdateSymbols').checked, confirm: true },
+          { timeout: 330000 });
+        setLog(res.log || '');
+        setStatus('烧录完成' + (res.updated_symbols ? '，符号表已更新' : '') +
+          (res.reconnected ? '，已重新连接' : ''), 'ok');
+        if (res.updated_symbols) { try { await loadCatalog(sid); } catch (e) { console.warn(e); } }
+        await loadSources();
+        await refreshStatus();
+        S.machineCardKey = '';
+        renderSourceHeros();
+        toast('烧录完成' + (res.updated_symbols ? '，符号表已更新' : ''), 'ok');
+        setTimeout(close, 900);
+      } catch (e) {
+        setStatus('烧录失败：' + brief(e.message), 'err');
+        setBusy('');
+      }
+    };
+    if (!axfOk) {
+      flashBtn.disabled = true;
+      setStatus('AXF 不存在，请先编译', 'err');
+    }
   }
 
   async function flashMachine(sid) {
@@ -5334,26 +5456,7 @@
       toast('读取 AXF 状态失败: ' + brief(e.message), 'err');
       return;
     }
-    const choice = await askFlash(info, src);
-    if (!choice || choice.mode === 'cancel') return;
-    const doBuild = choice.mode === 'build';
-    toast((doBuild ? '正在编译并烧录 ' : '正在烧录 ') + (src.label || sid) + '…');
-    try {
-      const res = await post('/api/sources/' + encodeURIComponent(sid) + '/flash',
-        { build: doBuild, update_symbols: choice.update }, { timeout: 330000 });
-      if (res.updated_symbols) {
-        try { await loadCatalog(sid); } catch (e) { console.warn(e); }
-      }
-      await loadSources();
-      await refreshStatus();
-      S.machineCardKey = '';
-      renderSourceHeros();
-      toast('烧录完成' + (res.updated_symbols ? '，符号表已更新' : '') +
-        (res.reconnected ? '，已重新连接' : ''), 'ok');
-      if (res.log) console.info('[flash]', res.log);
-    } catch (e) {
-      toast('烧录失败: ' + brief(e.message), 'err');
-    }
+    openFlashDialog(sid, info, src);
   }
 
   async function connectOneSource(sid) {
