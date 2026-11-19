@@ -94,8 +94,6 @@
     sources: [],
     primarySource: '',
     activeSource: '',
-    // 每个源当前“启动”的信号输入（同一源只允许一个）
-    activeInput: {},
     catalogs: new Map(),
     ocdConfigs: new Map(),
     // S.rows: 用户拥有的所有行（含仅支撑 AVG 的隐藏通道、两个开关都关的行）
@@ -125,6 +123,9 @@
     chartRightLock: false,   // overview 右端锁定实时（不切 follow）
     cacheLockAt: 0,          // 锁定时缓存窗口的节流刷新时间
     tlDrag: null,            // 时间轴拖拽会话
+    tlFloor: 0,              // 时间轴左端下限（0=默认最近 30 分钟）
+    hiddenBefore: 0,         // “重置显示”隐藏掉的历史起点（0=没有隐藏）
+    // 未开启波形检测的源：波形隐藏、后续不记录/不显示；历史仍可回看。
     tlUiKey: '',
     tlSaveTimer: 0,
     // 服务端分块压缩录制缓存（旁路；只用于 overview/进度条，不改变 live 语义）
@@ -401,11 +402,8 @@
     D.chipBanner = $('#chipBanner');
     D.chipBannerText = $('#chipBannerText');
     D.brandSub = $('#brandSub');
-    D.cardProjectVal = $('#cardProjectVal');
-    D.cardProjectSub = $('#cardProjectSub');
-    D.cardSample = $('#cardSample');
-    D.cardAnalysis = $('#cardAnalysis');
-    D.cardAnalysisSub = $('#cardAnalysisSub');
+    D.btnAnalysis = $('#btnAnalysis');
+    D.btnRecord = $('#btnRecord');
     D.anaTabs = $('#anaTabs');
     D.anaSignal = $('#anaSignal');
     D.anaSignalY = $('#anaSignalY');
@@ -418,7 +416,7 @@
     D.btnAnaFull = $('#btnAnaFull');
     D.btnAnaLast = $('#btnAnaLast');
     D.btnAnaRefresh = $('#btnAnaRefresh');
-    D.cardRecordSub = $('#cardRecordSub');
+
     D.recCount = $('#recCount');
     D.recSeconds = $('#recSeconds');
     D.recStart = $('#recStart');
@@ -427,10 +425,11 @@
     D.btnRecVars = $('#btnRecVars');
     D.recVars = $('#recVars');
     D.btnRecExport = $('#btnRecExport');
-    D.cardSourceVal = $('#cardSourceVal');
+
     D.btnAddSource = $('#btnAddSource');
-    D.sourceBar = $('#sourceBar');
-    D.inputCards = $('#inputCards');
+    D.machineCards = $('#machineCards');
+    D.rateMiniHz = $('#rateMiniHz');
+    D.rateMiniPts = $('#rateMiniPts');
     D.sourceChips = $('#sourceChips');
     D.srcAddLabel = $('#srcAddLabel');
     D.srcAddKind = $('#srcAddKind');
@@ -454,11 +453,8 @@
     D.btnSrcAddOcdRefresh = $('#btnSrcAddOcdRefresh');
     D.btnSrcAddCreate = $('#btnSrcAddCreate');
     D.btnSrcAddCreateConnect = $('#btnSrcAddCreateConnect');
-    D.cardSourceSub = $('#cardSourceSub');
-    D.cardRateVal = $('#cardRateVal');
-    D.cardRateSub = $('#cardRateSub');
-    D.cardRateBar = $('#cardRateBar');
-    D.cardRateBarText = $('#cardRateBarText');
+
+
     D.btnImportVars = $('#btnImportVars');
     D.importModal = $('#importModal');
     D.importAxf = $('#importAxf');
@@ -472,6 +468,7 @@
     D.regInfoFile = $('#regInfoFile');
     D.btnImportRegInfo = $('#btnImportRegInfo');
     D.btnRecReset = $('#btnRecReset');
+    D.btnRecRestore = $('#btnRecRestore');
     D.writeCard = $('#writeCard');
     D.writeList = $('#writeList');
     D.writeArmed = $('#writeArmed');
@@ -978,85 +975,22 @@
   }
 
   function renderCards() {
-    const p = readProjects();
-    const prof = activeProfile();
-    if (D.cardProjectVal) {
-      D.cardProjectVal.textContent = S.profiles.active || p.active || '默认';
-    }
-    if (D.cardProjectSub) {
-      const model = S.mcu.active || S.mcu.expected || '';
-      const vars = (S.catalog.variables || []).length;
-      const periphs = peripheralList().length;
-      const bits = [];
-      if (model) bits.push(model);
-      if (vars) bits.push(vars + ' 变量');
-      if (periphs) bits.push(periphs + ' 外设');
-      if (prof && p.active && p.active !== prof.id) bits.push(p.active);
-      if (S.profileSavedAt) bits.push('已保存 ' + new Date(S.profileSavedAt).toLocaleTimeString('zh-CN', { hour12: false }));
-      D.cardProjectSub.textContent = bits.join(' · ') || '自动保存到 profiles/';
-      D.cardProjectSub.classList.toggle('warn', !!S.mcu.warning);
-    }
-
-    const rec = S.record || {};
-    if (D.cardRecordSub) {
-      const connected = sourceConnected(S.source) && !S.sampler?.error;
-      if (rec.count) {
-        D.cardRecordSub.textContent = Number(rec.count || 0).toLocaleString('en-US') +
-          ' 点 · 已录 ' + fmtDuration(rec.seconds || 0);
-      } else {
-        D.cardRecordSub.textContent = connected ? '等待样本…' : '连接后自动录制';
-      }
-    }
-
-    const activeSrc = sourceInfo(S.activeSource);
-    const kind = activeSrc?.kind || S.source?.kind || 'none';
-    const connected = activeSrc
-      ? !!activeSrc.connected
-      : (sourceConnected(S.source) && !S.sampler?.error);
-    const srcLabel = kind === 'openocd' ? 'OpenOCD' : kind === 'attach' ? 'TCL' : kind === 'sim' ? '仿真' : '待连接';
-    if (D.cardSourceVal) {
-      D.cardSourceVal.textContent = connected ? srcLabel : (kind === 'none' ? '待连接' : srcLabel + '（断开）');
-    }
-    if (D.cardSourceSub) {
-      const chip = S.mcu.detected || S.mcu.expected || '';
-      D.cardSourceSub.textContent = connected
-        ? (chip ? '已连接 · ' + chip : '已连接')
-        : (kind === 'none' ? '待连接 · 待运行' : '待重连');
-      D.cardSourceSub.classList.toggle('warn', !!S.sampler?.error);
-    }
-    if (D.btnConnect) {
-      const label = D.btnConnect.querySelector('.btn-label');
-      if (label) label.textContent = connected ? '断开' : '连接';
-      D.btnConnect.classList.toggle('primary', !connected);
-      D.btnConnect.classList.toggle('danger', !!connected);
-      D.btnConnect.title = connected
-        ? '再次按下断开，彻底结束 OpenOCD 并释放 HID / SWD，可切给 MRS、Keil 等工具'
-        : '连接当前信号源';
-    }
-
     const target = Number(S.rate) || 0;
     const actual = Number(S.sampler?.rate_actual) || 0;
-    const busy = Number(S.sampler?.busy_ms) || 0;
-    const duty = Number(S.sampler?.duty) || 0;
-    if (D.cardRateVal) D.cardRateVal.innerHTML = target + ' <i>Hz</i>';
-    if (D.cardRateSub) {
-      D.cardRateSub.textContent = connected
-        ? '实际 ' + actual.toFixed(1) + ' Hz · ' + busy.toFixed(1) + ' ms/轮'
-        : '实际 --';
+    const connected = sourceConnected(S.source) && !S.sampler?.error;
+    if (D.rateMiniHz) {
+      D.rateMiniHz.textContent = connected ? actual.toFixed(0) : String(target || '--');
+      D.rateMiniHz.title = connected
+        ? '实际 ' + actual.toFixed(1) + ' Hz（目标 ' + target + ' Hz）'
+        : '目标 ' + target + ' Hz（未连接）';
     }
-    // 占用率 = 一轮读+推送耗时 / 目标周期; 拉满说明探针已经读不过来
-    const pct = Math.max(0, Math.min(100, duty * 100));
-    if (D.cardRateBar) {
-      D.cardRateBar.style.width = pct.toFixed(1) + '%';
-      D.cardRateBar.classList.toggle('neg', duty >= 0.95);
-    }
-    if (D.cardRateBarText) {
-      D.cardRateBarText.textContent = connected
-        ? '占用 ' + (duty * 100).toFixed(0) + '%'
-        : '占用 --';
-      D.cardRateBarText.title = connected
-        ? '每轮采样耗时 / 目标周期 (1/' + target + 's)。100% 表示刚好读得过来，超过就自动降速'
-        : '连接后显示采样占用率';
+    if (D.rateMiniPts) {
+      const rec = S.record || {};
+      const n = Number(rec.count || 0);
+      D.rateMiniPts.textContent = n ? n.toLocaleString('en-US') + ' 点' : '-- 点';
+      D.rateMiniPts.title = n
+        ? '已录 ' + n.toLocaleString('en-US') + ' 点 · ' + fmtDuration(rec.seconds || 0)
+        : '连接后自动录制';
     }
     renderRecordPanel();
   }
@@ -1582,9 +1516,6 @@
       scheduleHistoryReload();
       S.dirty = true;
     }
-    // 行集合/开关变化后，输入卡片要跟着增删（值由 updateInputValues 刷新）。
-    S.inputCardKey = '';
-    renderInputCards();
   }
 
   // ---------------------------------------------------------------- 写入模块
@@ -4598,7 +4529,6 @@
         if (vt.conv) setTableNum(vt.conv, isCalibrated(v) ? fmtTableNum(convertedValue(v, rawValue(v, vals)), v) : '-', 'num vt-conv');
       }
     }
-    updateInputValues();
     refreshWriteUI();
     const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
     if (now - S.lastStatsAt > 240) {
@@ -4868,10 +4798,10 @@
     } catch {}
   }
 
-  // ---------------------------------------------------------------- 多输入源 UI
+  // ---------------------------------------------------------------- 机型卡片
+  // 一个机型一张卡；同一信号源用同一颜色（颜色来自源，不是机型）。
   function renderSourceHeros() {
-    renderSourceBar();
-    renderInputCards();
+    renderMachineCards();
   }
 
   function isCh906a(src) {
@@ -4879,175 +4809,113 @@
     return text.includes('CH906A');
   }
 
-  function renderSourceBar() {
-    const box = D.sourceBar;
-    if (!box) return;
-    const list = S.sources || [];
-    const active = sourceInfo(S.activeSource) || list[0] || null;
-    const key = JSON.stringify({
-      list: list.map((x) => [x.id, x.label, x.kind, x.connected, x.error,
-        x.color, x.rate_actual, x.rate]),
-      active: S.activeSource,
+  function machineCardsData() {
+    const items = (S.profiles.items || []).slice();
+    const byProfile = new Map();
+    for (const src of S.sources || []) {
+      const pid = String(src.profile || '');
+      if (pid && !byProfile.has(pid)) byProfile.set(pid, src);
+    }
+    const out = [];
+    for (const prof of items) {
+      const src = byProfile.get(String(prof.id)) || null;
+      out.push({ prof, src });
+    }
+    // 没有机型的源（自定义/临时）也各占一张卡
+    for (const src of S.sources || []) {
+      const pid = String(src.profile || '');
+      if (pid && items.some((p) => String(p.id) === pid)) continue;
+      out.push({ prof: null, src });
+    }
+    // 排序：当前机型第一，其次有源的，最后未绑定的；同组保持原顺序。
+    out.sort((a, b) => {
+      const rank = (x) => {
+        if (x.prof && String(x.prof.id) === String(S.profiles.active || '')) return 0;
+        if (x.src && x.src.connected) return 1;
+        if (x.src) return 2;
+        return 3;
+      };
+      return rank(a) - rank(b);
     });
-    if (key === S.sourceBarKey) return;
-    S.sourceBarKey = key;
-    box.innerHTML = '';
-    if (!list.length) {
-      box.innerHTML = '<span class="muted" style="font-size:11px">还没有输入源，点右上角“新增源”。</span>';
-      return;
-    }
-    for (const src of list) {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'src-chip' + (src.id === S.activeSource ? ' active' : '');
-      b.dataset.source = src.id;
-      b.style.setProperty('--src', src.color || '#22d3ee');
-      const state = src.error ? '错误' : (src.connected ? '在线' : '待连接');
-      const stateCls = src.error ? 'err' : (src.connected ? 'ok' : '');
-      b.innerHTML = '<span class="dot"></span>' + esc(src.label || src.id) +
-        '<em>' + esc(isCh906a(src) ? '自定义' : (src.kind || '?')) + '</em>' +
-        '<span class="st ' + stateCls + '">' + esc(state) + '</span>';
-      b.title = (src.label || src.id) + ' · ' + (src.profile_name || src.profile || '—');
-      box.appendChild(b);
-    }
-    if (!active) return;
-    const actions = document.createElement('div');
-    actions.className = 'src-actions';
-    const add = (label, act, cls = '') => {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.dataset.srcAct = act;
-      b.className = cls;
-      b.textContent = label;
-      actions.appendChild(b);
-    };
-    add(active.connected ? '断开' : '连接', 'connect');
-    add('复位', 'reset');
-    add('编辑', 'edit');
-    if (isCh906a(active)) add('写入', 'write', 'write');
-    if (list.length > 1) add('×', 'remove', 'danger');
-    box.appendChild(actions);
+    return out;
   }
 
-  function renderInputCards() {
-    const box = D.inputCards;
+  function renderMachineCards() {
+    const box = D.machineCards;
     if (!box) return;
-    const list = S.sources || [];
-    const rows = Array.from(S.rows.values()).filter(
-      (r) => r.kind !== 'virtual' && (r.table || r.plot));
-    const fallbackSid = S.activeSource || (list[0] && list[0].id) || '';
-    const sidOf = (r) => {
-      const sid = rowSourceId(r);
-      return sourceInfo(sid) ? sid : fallbackSid;
-    };
+    const cards = machineCardsData();
     const key = JSON.stringify({
-      sources: list.map((x) => [x.id, x.label, x.connected, x.error, x.color, x.rate]),
-      rows: rows.map((r) => [r.id, sidOf(r), r.name, r.unit, r.color]),
-      active: S.activeInput,
+      active: S.profiles.active,
+      cards: cards.map(({ prof, src }) => [
+        prof ? prof.id : '', prof ? prof.name : '', prof ? prof.mcu : '',
+        prof ? prof.variables : 0, prof ? prof.peripherals : 0,
+        src ? [src.id, src.label, src.kind, src.connected, src.error,
+          src.color, src.rate_actual, src.rate, src.enabled] : null,
+      ]),
     });
-    if (key === S.inputCardKey) return;
-    S.inputCardKey = key;
+    if (key === S.machineCardKey) return;
+    S.machineCardKey = key;
     box.innerHTML = '';
-    if (!list.length) {
-      box.innerHTML = '<div class="input-card off"><div class="ic-empty">还没有输入源。</div></div>';
-      return;
-    }
-    const latest = latestSample();
-    const vals = latest ? latest[1] : [];
-    for (const src of list) {
-      const srcRows = rows.filter((r) => sidOf(r) === src.id);
-      if (!srcRows.length) {
-        const el = document.createElement('div');
-        el.className = 'input-card off';
-        el.dataset.source = src.id;
-        el.style.setProperty('--src', src.color || '#22d3ee');
-        el.innerHTML = '<div class="ic-head"><span class="ic-src">' + esc(src.label || src.id) +
-          '</span><span class="ic-state">未选择信号</span></div>' +
-          '<div class="ic-empty">在左侧“已选择”里加入信号</div>' +
-          '<div class="ic-foot"><button class="ic-btn" data-ic-act="pick">去选择</button></div>';
-        box.appendChild(el);
-        continue;
+    for (const { prof, src } of cards) {
+      const el = document.createElement('div');
+      const pid = prof ? String(prof.id) : '';
+      const active = pid && pid === String(S.profiles.active || '');
+      const connected = !!(src && src.connected);
+      const off = !!(src && src.enabled === false);
+      const err = src && src.error ? String(src.error) : '';
+      el.className = 'machine-card' + (active ? ' active' : '')
+        + (connected && !off ? '' : ' off');
+      el.dataset.profile = pid;
+      el.dataset.source = src ? src.id : '';
+      el.style.setProperty('--src', (src && src.color) || '#3c4f69');
+      const state = off ? '已关闭' : (err ? '连接错误' : (connected ? '已连接' : '待连接'));
+      const stateCls = off ? '' : (err ? 'err' : (connected ? 'ok' : ''));
+      const name = prof ? (prof.name || prof.id) : (src ? (src.label || src.id) : '—');
+      const meta = [];
+      if (prof) {
+        if (prof.mcu) meta.push(prof.mcu);
+        if (prof.variables) meta.push(prof.variables + ' 变量');
+        if (prof.peripherals) meta.push(prof.peripherals + ' 外设');
       }
-      for (const row of srcRows) {
-        const active = S.activeInput[src.id] === row.id;
-        const connected = !!src.connected;
-        const state = active ? (connected ? '运行中' : '待连接')
-          : (S.activeInput[src.id] ? '待切换' : '待启动');
-        const stateCls = active ? (connected ? 'ok' : 'err') : '';
-        const v = rowValue(row, vals);
-        const el = document.createElement('div');
-        el.className = 'input-card' + (active ? ' active' : '') + (connected ? '' : ' off');
-        el.dataset.source = src.id;
-        el.dataset.row = row.id;
-        el.style.setProperty('--src', row.color || src.color || '#22d3ee');
-        el.title = (src.label || src.id) + ' · ' + (row.name || row.id) +
-          (row.addr != null ? ' · 0x' + Number(row.addr).toString(16).toUpperCase() : '');
-        el.innerHTML =
-          '<div class="ic-head"><span class="ic-src">' + esc(src.label || src.id) +
-          '</span><span class="ic-state ' + stateCls + '">' + esc(state) + '</span></div>' +
-          '<div class="ic-name">' + esc(row.name || row.id) + '</div>' +
-          '<div class="ic-value">' + esc(fmtPhysical(row, v)) +
-          '<small>' + esc(row.unit || '') + '</small></div>' +
-          '<div class="ic-foot"><span class="ic-rate">' + esc(fmtAxis(src.rate_actual || src.rate || 0)) + ' Hz</span>' +
-          '<button class="ic-btn' + (active ? ' on' : '') + '" data-ic-act="' +
-          (active ? 'stop' : 'start') + '">' + (active ? '停止' : (S.activeInput[src.id] ? '切换' : '启动')) + '</button>' +
-          (isCh906a(src) ? '<button class="ic-btn write" data-ic-act="write">写入</button>' : '') +
-          '</div>';
-        box.appendChild(el);
-      }
+      if (src) meta.push(src.kind || '?');
+      el.innerHTML =
+        '<div class="mc-head"><span class="mc-src">' +
+        (src ? '源 · ' + esc(src.label || src.id) : '未绑定源') + '</span>' +
+        '<span class="mc-state ' + stateCls + '">' + esc(state) + '</span></div>' +
+        '<div class="mc-name">' + esc(name) + '</div>' +
+        '<div class="mc-meta">' + esc(meta.join(' · ') || '—') + '</div>' +
+        '<div class="mc-foot">' +
+        (src ? '<button class="mc-btn" data-mc-act="connect">' + (connected ? '断开' : '连接') + '</button>' : '') +
+        (src ? '<button class="mc-btn" data-mc-act="toggle">' + (off ? '启用' : '关闭') + '</button>' : '') +
+        (src && isCh906a(src) ? '<button class="mc-btn write" data-mc-act="write">写入</button>' : '') +
+        '<button class="mc-btn" data-mc-act="edit">编辑</button>' +
+        (src && (S.sources || []).length > 1 ? '<button class="mc-btn danger" data-mc-act="remove">×</button>' : '') +
+        '</div>' +
+        (err ? '<div class="mc-err" title="' + esc(err) + '">' + esc(err) + '</div>' : '');
+      box.appendChild(el);
     }
+    const add = document.createElement('div');
+    add.className = 'machine-card add';
+    add.dataset.mcAct = 'add';
+    add.textContent = '+ 新增机型 / 源';
+    box.appendChild(add);
   }
 
-  function updateInputValues() {
-    const box = D.inputCards;
-    if (!box) return;
-    const latest = latestSample();
-    const vals = latest ? latest[1] : [];
-    for (const el of box.querySelectorAll('.input-card[data-row]')) {
-      const row = S.rows.get(el.dataset.row);
-      if (!row) continue;
-      const value = el.querySelector('.ic-value');
-      if (!value) continue;
-      value.innerHTML = esc(fmtPhysical(row, rowValue(row, vals))) +
-        '<small>' + esc(row.unit || '') + '</small>';
-    }
-  }
-
-  function activateInput(sid, rid) {
-    if (!sid || !rid) return;
-    S.activeInput[sid] = rid;
-    S.focusId = rid;
-    S.dirty = true;
-    if (S.activeSource !== sid) selectSource(sid);
-    S.inputCardKey = '';
-    renderInputCards();
-    const box = D.inputCards;
-    if (box) {
-      const el = Array.from(box.querySelectorAll('.input-card.active'))
-        .find((x) => x.dataset.row === rid);
-      if (el && el.scrollIntoView) {
-        try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) {}
-      }
-    }
-  }
-
-  async function startInput(sid, rid) {
+  async function toggleSourceEnabled(sid) {
     const src = sourceInfo(sid);
     if (!src) return;
-    if (!src.connected) {
-      await connectOneSource(sid);
-      const after = sourceInfo(sid);
-      if (!after || !after.connected) return;
+    const next = src.enabled === false;
+    try {
+      await post('/api/sources/' + encodeURIComponent(sid),
+        { enabled: next }, { timeout: 8000 });
+      await loadSources();
+      await refreshStatus();
+      S.machineCardKey = '';
+      renderSourceHeros();
+      toast((next ? '已启用' : '已关闭') + '输入源: ' + (src.label || sid), 'ok');
+    } catch (e) {
+      toast('切换失败: ' + brief(e.message), 'err');
     }
-    activateInput(sid, rid);
-  }
-
-  function stopInput(sid) {
-    delete S.activeInput[sid];
-    S.focusId = '';
-    S.dirty = true;
-    S.inputCardKey = '';
-    renderInputCards();
   }
 
   async function resetOneSource(sid) {
@@ -5452,8 +5320,7 @@
       const cur = sourceInfo(sid);
       if (cur && !cur.error) {
         cur.error = msg;
-        S.sourceBarKey = '';
-        S.inputCardKey = '';
+        S.machineCardKey = '';
         renderSourceHeros();
       }
     }
@@ -7028,6 +6895,9 @@
   // 以后若服务端提供完整录制索引，只需替换这个函数和 loadHistory()。
   const TL_MIN_SPAN_MS = 500;
   const TL_OVERVIEW_MS = 2 * 60 * 1000;
+  // 时间轴默认只展示最近 30 分钟；更早的历史用 «10m 逐段加载。
+  // 录制几小时时，整段铺在一条轨道上会让窗口窄到无法拖动。
+  const TL_MAX_DEFAULT_MS = 30 * 60 * 1000;
 
   function getTimelineSamples() {
     return S.samples;
@@ -7061,7 +6931,13 @@
     if (!live) return cache;
     // 轨道起点用服务端缓存（完整录制周期）；终点取缓存尾部或尚未落盘的实时尾巴。
     const last = Math.max(cache.last, live.last);
-    return { first: cache.first, last, span: Math.max(0, last - cache.first) };
+    // 默认只铺最近 TL_MAX_DEFAULT_MS；用户点 «10m 后 S.tlFloor 会往前放。
+    const floor = Number.isFinite(S.tlFloor) && S.tlFloor > 0
+      ? Math.max(cache.first, S.tlFloor)
+      : Math.max(cache.first, last - TL_MAX_DEFAULT_MS);
+    const first = Math.min(floor, last);
+    return { first, last, span: Math.max(0, last - first),
+             fullFirst: cache.first, fullSpan: Math.max(0, last - cache.first) };
   }
 
   function timelineMinSpan(bounds) {
@@ -8011,9 +7887,13 @@
         }
       : ensureChartRange();
     if (!cur) return;
-    // 往左扩 10 分钟：2 分钟窗口 → 12 分钟，再点 → 22 分钟，直到缓存起点。
-    const start = Math.max(bounds.first, cur.start - TL_PAGE_MS);
-    if (cur.start - start < 500) {
+    // 先把轨道左端往前放 10 分钟（默认 30 分钟 → 40 分钟 …），
+    // 再把窗口起点往前扩 10 分钟；这样长录制也能一段段往回看。
+    const fullFirst = Number.isFinite(bounds.fullFirst) ? bounds.fullFirst : bounds.first;
+    const nextFloor = Math.max(fullFirst, bounds.first - TL_PAGE_MS);
+    if (nextFloor < bounds.first - 1) S.tlFloor = nextFloor;
+    const start = Math.max(nextFloor, cur.start - TL_PAGE_MS);
+    if (cur.start - start < 500 && nextFloor >= bounds.first - 1) {
       toast('已经到最早的历史', 'ok');
       return;
     }
@@ -8040,6 +7920,7 @@
   }
 
   function pageChartLatest() {
+    S.tlFloor = 0;
     const bounds = timelineBounds();
     if (!bounds || bounds.span <= 0) return;
     const page = Math.min(TL_OVERVIEW_MS, Math.max(500, bounds.span));
@@ -8172,6 +8053,7 @@
   function resetChartTimeline() {
     S.chartFollow = true;
     S.chartRange = null;
+    S.tlFloor = 0;
     S.chartAutoFull = false;
     S.chartRightLock = false;
     S.cacheLockAt = 0;
@@ -9423,35 +9305,30 @@
       doConnect(mode);
     });
     $('#btnDisconnect').addEventListener('click', disconnectSource);
-    D.sourceBar?.addEventListener('click', (e) => {
-      const chip = e.target.closest('.src-chip');
-      if (chip) { selectSource(chip.dataset.source); return; }
-      const act = e.target.closest('[data-src-act]')?.dataset.srcAct;
-      if (!act) return;
-      const sid = S.activeSource;
-      if (!sid) return;
-      if (act === 'connect') {
+    D.machineCards?.addEventListener('click', (e) => {
+      const card = e.target.closest('.machine-card');
+      if (!card) return;
+      const act = e.target.closest('[data-mc-act]')?.dataset.mcAct || '';
+      const sid = card.dataset.source || '';
+      const pid = card.dataset.profile || '';
+      if (act === 'add') { openSourceAdd(); return; }
+      if (act === 'connect' && sid) {
         const src = sourceInfo(sid);
         if (src && src.connected) disconnectOneSource(sid);
         else connectOneSource(sid);
         return;
       }
-      if (act === 'reset') { resetOneSource(sid); return; }
-      if (act === 'edit') { selectSource(sid).then(() => togglePanel('source')); return; }
+      if (act === 'toggle' && sid) { toggleSourceEnabled(sid); return; }
       if (act === 'write') { openCh906aPanel(); return; }
-      if (act === 'remove') { removeOneSource(sid); return; }
-    });
-    D.inputCards?.addEventListener('click', (e) => {
-      const card = e.target.closest('.input-card');
-      if (!card) return;
-      const sid = card.dataset.source || '';
-      const rid = card.dataset.row || '';
-      const act = e.target.closest('[data-ic-act]')?.dataset.icAct || '';
-      if (act === 'stop') { stopInput(sid); return; }
-      if (act === 'start') { startInput(sid, rid); return; }
-      if (act === 'write') { openCh906aPanel(); return; }
-      if (act === 'pick') { selectSource(sid); return; }
-      if (rid) activateInput(sid, rid);
+      if (act === 'remove' && sid) { removeOneSource(sid); return; }
+      if (act === 'edit') {
+        if (sid) selectSource(sid).then(() => togglePanel('source'));
+        else togglePanel('project');
+        return;
+      }
+      // 点卡片本体：切机型（有 profile 时），否则切源
+      if (pid) { switchMachine(pid); return; }
+      if (sid) selectSource(sid);
     });
     D.sourceChips?.addEventListener('click', (e) => {
       const chip = e.target.closest('.source-chip');
@@ -9543,14 +9420,9 @@
       saveLocal();
     });
 
-    // 顶部 4 张控制卡：信号源 / 机型 / 采样录制 / 分析（按 DOM 顺序）
-    for (const card of $$('.ctl-card')) {
-      const go = () => togglePanel(card.dataset.go);
-      card.addEventListener('click', go);
-      card.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); }
-      });
-    }
+    // 顶栏：分析 / 录制 两个按钮打开对应面板
+    D.btnAnalysis?.addEventListener('click', () => togglePanel('analysis'));
+    D.btnRecord?.addEventListener('click', () => togglePanel('sample'));
     D.anaTabs?.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-ana-mode]');
       if (!btn) return;
@@ -9650,9 +9522,10 @@
     D.btnImportRegInfo?.addEventListener('click', () => D.regInfoFile?.click());
     D.regInfoFile?.addEventListener('change', () => { if (D.regInfoFile.files?.length) importRegInfo(); });
     D.btnRecReset?.addEventListener('click', () => {
-      if (!confirm('只清空当前网页的波形显示，服务器录制继续。确定？')) return;
+      if (!confirm('只把历史波形从当前窗口隐藏，服务器录制继续。确定？')) return;
       clearAll();
     });
+    D.btnRecRestore?.addEventListener('click', () => { restoreHistory(); });
 
     // keyboard
     window.addEventListener('keydown', (e) => {
@@ -10515,7 +10388,6 @@
     if (!sx) {
       anaDrawEmpty('当前没有可用样本');
       D.anaInfo.textContent = '当前没有可用样本；连接后至少积累几秒，或点顶栏“同步”拉取服务端历史。';
-      if (D.cardAnalysisSub) D.cardAnalysisSub.textContent = 'FFT / 极限环 · 暂无样本';
       return;
     }
     if (mode === 'phase') {
@@ -10532,8 +10404,6 @@
     } else if (mode === 'limit') anaDrawLimit(sx);
     else anaDrawSpectrum(sx);
     const row = sx.row;
-    const label = (row.name || row.id) + ' · ' + anaRangeText();
-    if (D.cardAnalysisSub) D.cardAnalysisSub.textContent = label;
     S.dirty = true;
   }
 
@@ -10561,6 +10431,16 @@
   }
 
   function placePanel(el, card) {
+    if (!card) {
+      el.style.visibility = 'hidden';
+      el.hidden = false;
+      const w = el.offsetWidth;
+      el.style.left = Math.max(8, Math.round((window.innerWidth - w) / 2)) + 'px';
+      el.style.top = '70px';
+      el.style.maxHeight = Math.max(220, window.innerHeight - 90) + 'px';
+      el.style.visibility = '';
+      return;
+    }
     const r = card.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
@@ -10866,8 +10746,12 @@
   function clearAll() {
     clearPin();
     // 只清浏览器显示；服务器 Recorder / .record-cache 继续录制。
-    // displaySince 防止之后的 loadHistory 把刚清掉的旧样本又补回来。
-    if (S.lastT > S.displaySince) S.displaySince = S.lastT;
+    // displaySince 防止之后的 loadHistory 把刚清掉的旧样本又补回来；
+    // hiddenBefore 记住“从哪一刻起隐藏”，供“恢复历史”重新拉回。
+    if (S.lastT > S.displaySince) {
+      S.displaySince = S.lastT;
+      S.hiddenBefore = S.lastT;
+    }
     S.samples = [];
     S.lastT = 0;
     S.pauseAt = 0;
@@ -10900,6 +10784,23 @@
     S.dirty = true;
     if (S.ui.panel === 'analysis') anaRefresh();
     toast('已清空当前显示（服务器录制继续）', 'ok');
+  }
+
+  // 把“重置当前显示波形”隐藏掉的历史重新拉回来（不清服务器录制）。
+  async function restoreHistory() {
+    if (!S.hiddenBefore) {
+      toast('没有可恢复的历史', 'ok');
+      return;
+    }
+    S.displaySince = 0;
+    S.hiddenBefore = 0;
+    S.samples = [];
+    S.lastT = 0;
+    S.tlFloor = 0;
+    resetChartTimeline();
+    await loadHistory();
+    scheduleCacheWindow(0);
+    toast('已恢复历史波形', 'ok');
   }
 
   async function snapshot() {

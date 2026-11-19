@@ -7,8 +7,8 @@ CH906A 是 TCL 伪 MCU：寄存器表是「SFR 映射」（0x4000_0000 起 10 �
 N32G2108 固件的 467 个变量（led_blink / sys.BATLevel / SpeedValue[] …），
 `profile.json.source.axf` 也被改成那个 AXF。
 
-本脚本按 `tools/CH906A/ch906a/motorscope.py: profile_signal_defs()` 与
-`tools/CH906A/docs/motorscope.md` 的寄存器表重建 signals.json，并把 profile.json 的
+本脚本按 `custom/ch906a-tool/ch906a/motorscope.py: profile_signal_defs()` 与
+`custom/ch906a-tool/docs/motorscope.md` 的寄存器表重建 signals.json，并把 profile.json 的
 source 清空（CH906A 不依赖 AXF/SVD）。原文件先备份。
 """
 from __future__ import annotations
@@ -134,7 +134,7 @@ def main() -> int:
             "variable_count": len(VARIABLES),
             "peripheral_count": len(PERIPHERALS),
             "profile": "CH906A",
-            "note": "TCL 伪 MCU；表格由 tools/CH906A/ch906a/motorscope.py + docs/motorscope.md 恢复，不依赖 AXF/SVD",
+            "note": "TCL 伪 MCU；表格由 custom/ch906a-tool/ch906a/motorscope.py + docs/motorscope.md 恢复，不依赖 AXF/SVD",
         },
         "variables": VARIABLES,
         "peripherals": PERIPHERALS,

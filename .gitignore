@@ -16,6 +16,7 @@ profiles/*/config.json
 profiles/*/sampler.json
 profiles/*/annotations.json
 profiles/index.json
+profiles/*/*.bak*
 # 上面规则会误伤 profiles/demo/*.signals.json，这里放行演示表
 !profiles/demo/
 !profiles/demo/*.json
@@ -39,3 +40,11 @@ tools/openocd-wch/
 
 # 发行版打包产物（由 tools/package_release.py 生成）
 dist/
+
+# 自定义信号源：源码随仓库走，但运行期产物不进 git
+custom/*/__pycache__/
+custom/*/*.egg-info/
+custom/*/build/
+custom/*/dist/
+custom/*/.venv/
+custom/*/*.csv

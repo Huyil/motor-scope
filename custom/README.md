@@ -1,0 +1,57 @@
+# custom/ —— 自定义信号源
+
+每个子目录是一个**自定义信号源**：自带协议、驱动和（可选）网页面板，
+通过 MotorScope 的 `attach` 源接入，不需要改 `scope_server.py`。
+
+```text
+custom/
+  ch906a-tool/        CH906A 电池模拟器（串口 SCPI → TCL 伪 MCU）
+```
+
+## 约定
+
+一个自定义源最少提供：
+
+1. 一个 TCL 端点（默认 `127.0.0.1:6767`），实现 MotorScope 用到的原语：
+   `read_memory <addr> <bits> <count>`、`mww/mwh/mwb <addr> <value>`；
+2. 一份寄存器表 `profiles/<型号>/signals.json`（地址 → 信号名/单位/换算）；
+3. 启动脚本（`.cmd` / `.sh`），负责打开串口、起 TCL 端点、可选起网页面板。
+
+MotorScope 侧只需要：
+
+```bash
+python scope_server.py --attach 127.0.0.1:6767
+# 或在页面「新增源」里选 kind=attach、host/port 指向它
+```
+
+## 现有：CH906A
+
+```text
+custom/ch906a-tool/
+  ch906a/            协议、串口、TCL 桥、网页面板
+  docs/              协议与 MotorScope 集成说明
+  tests/             78 个单测（不需要硬件）
+  start_ch906a_scope.cmd
+```
+
+启动（Windows）：
+
+```bat
+cd custom\ch906a-tool
+start_ch906a_scope.cmd
+```
+
+它会占用 `COM21`（可用 `CH906_PORT` 覆盖），监听 TCL `6767` 与面板 `6768`。
+MotorScope 里对应 `profiles/CH906A`（SFR `0x4000_0000` 起 10 个寄存器）。
+
+> 安全：默认锁定远端测量（`SENSE` 只能为关）。没有接 Sense 四线时开启远端测量，
+> 输出瞬间可能升到 21V。见 `ch906a.conf`。
+
+## 新增一个自定义源
+
+1. 复制 `ch906a-tool` 为 `custom/<你的源>/`；
+2. 改协议与寄存器映射（`motorscope.py` 里的地址常量 + `profiles/<型号>/signals.json`）；
+3. 在 `profiles/` 下建对应型号（芯片名可写自定义，`arch` 用 `cw32` 即可）；
+4. 页面「新增源」→ `attach` → host/port 指向你的 TCL 端点。
+
+不需要改 MotorScope 的核心代码；`attach` 源与真实调试器走同一条采样链路。

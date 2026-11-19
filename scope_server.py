@@ -1198,6 +1198,12 @@ class Sampler(threading.Thread):
                 values = source.read(signals)
                 if gen != self.generation:
                     continue
+                # 所有列都是空（源都关闭/未就绪）时不写空行，避免录制里出现
+                # 整行 null 的垃圾块；历史保留原样。
+                if values and all(v is None for v in values):
+                    with self._lock:
+                        self.error = ""
+                    continue
                 t_ms = (t0 - self.epoch) * 1000.0
                 self.samples += 1
                 self._rate_n += 1
@@ -1473,6 +1479,8 @@ class SourceInstance:
         self.signals: List[Signal] = []
         self.error = ""
         self.connected = False
+        # 关闭的源不参与采样、不写录制；历史仍可回看。
+        self.enabled = True
         self.started_at_ms: Optional[float] = None
         self.last_t: Optional[float] = None
         self.rate_actual = 0.0
@@ -1497,6 +1505,7 @@ class SourceInstance:
             "id": self.id, "label": self.label, "kind": self.kind,
             "profile": self.profile_id, "rate": self.rate,
             "color": self.color, "connection": dict(self.connection),
+            "enabled": bool(self.enabled),
             "started_at_ms": self.started_at_ms, "signals": sigs,
         }
 
@@ -1509,6 +1518,7 @@ class SourceInstance:
             "arch": self.arch, "mcu": self.mcu,
             "chip": self.chip,
             "connected": bool(self.connected and self.backend is not None),
+            "enabled": bool(self.enabled),
             "rate": round(float(self.rate or 0), 1),
             "rate_actual": round(float(self.rate_actual or 0), 1),
             "busy_ms": round(float(self.busy_ms or 0), 2),
@@ -1556,7 +1566,7 @@ class SourceWorker(threading.Thread):
         app = self.manager.app
         next_due = 0.0
         while not self._stop_evt.is_set():
-            if not inst.connected or inst.backend is None:
+            if not inst.connected or inst.backend is None or not getattr(inst, "enabled", True):
                 self._wait(0.2)
                 continue
             signals = list(inst.signals)
@@ -1687,7 +1697,7 @@ class AggregateSource(Source):
         out: Dict[str, Any] = {}
         for sid, sigs in groups.items():
             inst = self.manager.sources.get(sid)
-            if inst is None:
+            if inst is None or not getattr(inst, "enabled", True):
                 for sig in sigs:
                     out[sig.key] = None
                 continue
@@ -1848,6 +1858,7 @@ class SourceManager:
                 raw.get("connection") if isinstance(raw.get("connection"), dict) else {},
                 str(raw.get("color") or _source_color(i)),
             )
+            inst.enabled = raw.get("enabled", True) is not False
             inst.started_at_ms = (float(raw["started_at_ms"])
                                   if raw.get("started_at_ms") is not None else None)
             self._load_profile_for(inst)
@@ -1955,6 +1966,8 @@ class SourceManager:
         out: List[Signal] = []
         seen = set()
         for inst in self.sources.values():
+            # 关闭的源也保留在列集合里：这样历史列不会重排/丢列；
+            # 它的 read 返回 None（不记录新值），旧数据仍可回看。
             for sig in inst.signals:
                 if sig.key in seen:
                     continue
@@ -1963,7 +1976,8 @@ class SourceManager:
         return out
 
     def _fusion_rate(self) -> float:
-        rates = [float(s.rate) for s in self.sources.values() if s.signals]
+        rates = [float(s.rate) for s in self.sources.values()
+                 if s.signals and getattr(s, "enabled", True)]
         if rates:
             self.fusion_rate = max(1.0, min(300.0, max(rates)))
         return self.fusion_rate
@@ -1992,9 +2006,13 @@ class SourceManager:
         self.fusion_rate = max(1.0, min(300.0, float(fusion_rate or 100.0)))
         self.app.sampler.set_signals(list(signals), self.fusion_rate)
         any_connected = any(s.connected and s.backend is not None
+                            and getattr(s, "enabled", True)
                             for s in self.sources.values())
         if any_connected:
             self.app.sampler.set_source(self.aggregate)
+        else:
+            # 所有已连接源都关闭：停采样（不写 null 行）；历史仍在缓存里。
+            self.app.sampler.set_source(None)
         for inst in self.sources.values():
             worker = getattr(inst, "worker", None)
             if worker is not None:
@@ -2227,6 +2245,10 @@ class SourceManager:
             inst.connection.update(payload["connection"])
         if payload.get("color"):
             inst.color = str(payload["color"])
+        if payload.get("enabled") is not None:
+            inst.enabled = bool(payload.get("enabled"))
+            # 关闭的源立刻停止采样；历史仍可回看，重新打开后从当前时刻续。
+            self._apply_signals(self._flat_signals(), self._fusion_rate(), persist=False)
         self._save_workspace()
         self.app.sync_pipeline_from_runtime()
         return {"ok": True, "source": inst.status(),
@@ -2574,6 +2596,7 @@ class SourceManager:
         if inst.id == self.primary_id:
             self.app.source = None
         any_connected = any(s.connected and s.backend is not None
+                            and getattr(s, "enabled", True)
                             for s in self.sources.values())
         if not any_connected:
             self.app.sampler.set_source(None)

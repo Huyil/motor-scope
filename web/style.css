@@ -737,7 +737,46 @@ body.booting #app { pointer-events: none; }
 }
 
 #hero { display: flex; flex-direction: column; gap: 8px; flex: 0 0 auto; min-width: 0; }
-#heroMetrics { display: grid; grid-template-columns: 1fr 1fr 1fr 1.25fr; gap: 10px; min-width: 0; }
+
+/* ---- 机型卡片（一个机型一张；同源同色） ---- */
+.machine-cards { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px; min-width: 0; }
+.machine-cards::-webkit-scrollbar { height: 4px; }
+.machine-cards::-webkit-scrollbar-thumb { background: #1a2b45; border-radius: 4px; }
+.machine-card {
+  flex: 0 0 208px; position: relative; padding: 8px 10px 7px; border: 1px solid var(--line);
+  border-radius: 10px; background: linear-gradient(180deg, rgba(16,28,48,.72), rgba(13,22,38,.72));
+  cursor: pointer; min-width: 0;
+}
+.machine-card::before { content: ""; position: absolute; left: 0; top: 9px; bottom: 9px; width: 3px; border-radius: 3px; background: var(--src, #22d3ee); opacity: .85; }
+.machine-card:hover { border-color: var(--line2); }
+.machine-card.active { border-color: color-mix(in srgb, var(--src, #22d3ee) 55%, var(--line)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--src, #22d3ee) 18%, transparent); }
+.machine-card.off { opacity: .62; }
+.machine-card .mc-head { display: flex; align-items: center; gap: 5px; min-width: 0; font-size: 9px; color: var(--muted2); }
+.machine-card .mc-src { font-family: var(--mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.machine-card .mc-state { margin-left: auto; font-size: 8.5px; white-space: nowrap; }
+.machine-card .mc-state.ok { color: var(--green); }
+.machine-card .mc-state.err { color: var(--red); }
+.machine-card .mc-name { margin-top: 3px; font-size: 13px; font-weight: 600; color: #eaf6ff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.machine-card .mc-meta { margin-top: 2px; font-family: var(--mono); font-size: 9px; color: var(--muted2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.machine-card .mc-foot { display: flex; align-items: center; gap: 4px; margin-top: 7px; }
+.machine-card .mc-btn { height: 20px; padding: 0 7px; font-size: 9px; border: 1px solid var(--line2); border-radius: 4px; background: rgba(8,14,26,.55); color: var(--muted); cursor: pointer; }
+.machine-card .mc-btn:hover { color: var(--text); border-color: #35507a; }
+.machine-card .mc-btn.write { color: var(--amber); border-color: rgba(245,158,11,.35); }
+.machine-card .mc-btn.danger:hover { color: var(--red); border-color: rgba(251,77,103,.5); }
+.machine-card .mc-err { margin-top: 5px; font-size: 9px; color: var(--red); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.machine-card.add { display: flex; align-items: center; justify-content: center; color: var(--muted2); font-size: 11px; border-style: dashed; }
+.machine-card.add:hover { color: var(--cyan); border-color: rgba(34,211,238,.4); }
+
+/* ---- 顶栏采样率 / 点数小模块 ---- */
+.rate-mini {
+  display: inline-flex; align-items: baseline; gap: 3px; height: 28px; padding: 0 9px;
+  border: 1px solid var(--line); border-radius: 7px; background: rgba(13,22,38,.7);
+  font-family: var(--mono); white-space: nowrap;
+}
+.rate-mini b { font-size: 12.5px; color: var(--text); font-weight: 600; }
+.rate-mini span { font-size: 9px; color: var(--muted2); }
+.rate-mini em { font-style: normal; font-size: 9px; color: var(--muted2); margin-left: 4px; padding-left: 6px; border-left: 1px solid var(--line2); }
+@media (max-width: 900px) { .machine-card { flex-basis: 180px; } }
 .source-heroes { display: grid; grid-template-columns: repeat(auto-fill, minmax(245px, 320px)); gap: 8px; min-width: 0; }
 .source-hero {
   --src: #22d3ee;
@@ -764,60 +803,6 @@ body.booting #app { pointer-events: none; }
 .source-hero .sh-btn:hover { color: var(--text); border-color: #35507a; }
 .source-hero .sh-btn.danger:hover { color: var(--red); border-color: rgba(251,77,103,.5); }
 .source-hero.has-error { border-color: rgba(251,77,103,.35); }
-/* ---- 输入源条 + 每信号输入卡片（顶部按钮下沉到源/输入） ---- */
-.source-bar { display: flex; align-items: center; gap: 6px; min-width: 0; overflow-x: auto; padding-bottom: 2px; }
-.source-bar::-webkit-scrollbar { height: 4px; }
-.source-bar::-webkit-scrollbar-thumb { background: #1a2b45; border-radius: 4px; }
-.src-chip {
-  display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px;
-  border: 1px solid var(--line); border-radius: 999px; background: rgba(13,22,38,.7);
-  color: var(--muted); font-size: 11px; white-space: nowrap; cursor: pointer; flex: 0 0 auto;
-}
-.src-chip:hover { color: var(--text); border-color: var(--line2); }
-.src-chip.active { color: var(--text); border-color: rgba(34,211,238,.45); background: rgba(34,211,238,.08); }
-.src-chip .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--src, #22d3ee); box-shadow: 0 0 7px color-mix(in srgb, var(--src, #22d3ee) 55%, transparent); }
-.src-chip em { font-style: normal; font-family: var(--mono); font-size: 8.5px; color: var(--muted2); border: 1px solid var(--line2); border-radius: 4px; padding: 0 3px; }
-.src-chip .st { font-size: 9px; color: var(--muted2); }
-.src-chip .st.ok { color: var(--green); }
-.src-chip .st.err { color: var(--red); }
-.src-actions { display: flex; gap: 4px; margin-left: auto; flex: 0 0 auto; }
-.src-actions button {
-  height: 24px; padding: 0 7px; font-size: 9.5px; border: 1px solid var(--line2);
-  border-radius: 5px; background: rgba(8,14,26,.55); color: var(--muted); cursor: pointer;
-}
-.src-actions button:hover { color: var(--text); border-color: #35507a; }
-.src-actions button.danger:hover { color: var(--red); border-color: rgba(251,77,103,.5); }
-.src-actions button.write { color: var(--amber); border-color: rgba(245,158,11,.35); }
-
-.input-cards { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px; min-width: 0; }
-.input-cards::-webkit-scrollbar { height: 4px; }
-.input-cards::-webkit-scrollbar-thumb { background: #1a2b45; border-radius: 4px; }
-.input-card {
-  flex: 0 0 188px; position: relative; padding: 8px 10px 7px; border: 1px solid var(--line);
-  border-radius: 10px; background: linear-gradient(180deg, rgba(16,28,48,.72), rgba(13,22,38,.72));
-  cursor: pointer; min-width: 0;
-}
-.input-card::before { content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px; border-radius: 3px; background: var(--src, #22d3ee); opacity: .8; }
-.input-card:hover { border-color: var(--line2); }
-.input-card.active { border-color: color-mix(in srgb, var(--src, #22d3ee) 55%, var(--line)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--src, #22d3ee) 18%, transparent); }
-.input-card.off { opacity: .62; }
-.input-card .ic-head { display: flex; align-items: center; gap: 5px; min-width: 0; font-size: 9px; color: var(--muted2); }
-.input-card .ic-src { font-family: var(--mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.input-card .ic-state { margin-left: auto; font-size: 8.5px; white-space: nowrap; }
-.input-card .ic-state.ok { color: var(--green); }
-.input-card .ic-state.err { color: var(--red); }
-.input-card .ic-name { margin-top: 3px; font-size: 11.5px; font-weight: 600; color: #eaf6ff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.input-card .ic-value { margin-top: 2px; font-family: var(--mono); font-size: 18px; line-height: 1.1; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.input-card .ic-value small { margin-left: 3px; font-size: 9px; color: var(--muted); }
-.input-card .ic-foot { display: flex; align-items: center; gap: 4px; margin-top: 6px; }
-.input-card .ic-rate { font-family: var(--mono); font-size: 8.5px; color: var(--muted2); }
-.input-card .ic-btn { margin-left: auto; height: 20px; padding: 0 7px; font-size: 9px; border: 1px solid var(--line2); border-radius: 4px; background: rgba(8,14,26,.55); color: var(--muted); cursor: pointer; }
-.input-card .ic-btn:hover { color: var(--text); border-color: #35507a; }
-.input-card .ic-btn.on { color: var(--cyan); border-color: rgba(34,211,238,.45); background: rgba(34,211,238,.08); }
-.input-card .ic-btn.write { color: var(--amber); border-color: rgba(245,158,11,.35); }
-.input-card .ic-empty { margin-top: 8px; font-size: 10px; color: var(--muted2); }
-@media (max-width: 900px) { .input-card { flex-basis: 160px; } }
-
 .source-hero .sh-error {
   margin-top: 4px; padding: 3px 6px; border-radius: 5px;
   border: 1px solid rgba(251,77,103,.28); background: rgba(251,77,103,.07);
@@ -1242,7 +1227,6 @@ input[type="checkbox"]:checked::before { transform: rotate(-45deg) scale(1); }
 .only-mobile { display: none; }
 
 @media (max-width: 1180px) {
-  #heroMetrics { grid-template-columns: 1fr 1fr; }
   .stall-card { grid-column: span 2; }
   .legend-chip { max-width: 170px; }
 }

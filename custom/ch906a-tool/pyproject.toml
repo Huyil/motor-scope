@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ch906a"
+version = "0.2.0"
+description = "CH906A 电池模拟器串口控制工具（SCPI/ASCII）"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = ["pyserial>=3.5"]
+
+[project.scripts]
+ch906a = "ch906a.cli:main"
+
+[tool.setuptools]
+packages = ["ch906a"]

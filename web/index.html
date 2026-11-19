@@ -55,6 +55,18 @@
         <svg viewBox="0 0 24 24"><path d="M4 8h3l1.5-2h7L17 8h3v11H4z"/><circle cx="12" cy="13" r="3.2"/></svg>
         <span class="btn-label">截图</span>
       </button>
+      <button id="btnAnalysis" class="btn" title="频谱 / 相图 / 极限环分析" aria-label="分析">
+        <svg viewBox="0 0 24 24"><path d="M4 18V9m5 9V5m5 13v-6m5 6V8"/></svg>
+        <span class="btn-label">分析</span>
+      </button>
+      <button id="btnRecord" class="btn" title="采样 / 录制 / 导出" aria-label="录制">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/></svg>
+        <span class="btn-label">录制</span>
+      </button>
+      <div id="rateMini" class="rate-mini" title="采样率 / 已录点数">
+        <b id="rateMiniHz">--</b><span>Hz</span>
+        <em id="rateMiniPts">-- 点</em>
+      </div>
       <button id="btnSidebar" class="btn only-mobile" title="信号列表" aria-label="信号列表">
         <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
       </button>
@@ -100,35 +112,7 @@
 
     <main id="main">
       <section id="hero">
-        <div id="sourceBar" class="source-bar" aria-label="输入源"></div>
-        <div id="inputCards" class="input-cards" aria-label="信号输入"></div>
-        <div id="heroMetrics" class="hero-metrics">
-        <div class="metric ctl-card" id="cardSource" data-go="source" role="button" tabindex="0" title="选择并连接信号源">
-          <span class="ctl-head"><span class="ctl-kicker">当前源</span><span class="ctl-go">›</span></span>
-          <strong class="ctl-val" id="cardSourceVal">—</strong>
-          <small class="ctl-sub" id="cardSourceSub">OpenOCD / TCL / 仿真</small>
-        </div>
-
-        <div class="metric ctl-card" id="cardProject" data-go="project" role="button" tabindex="0" title="切换 / 新建机型">
-          <span class="ctl-head"><span class="ctl-kicker">机型配置</span><span class="ctl-go">›</span></span>
-          <strong class="ctl-val" id="cardProjectVal">—</strong>
-          <small class="ctl-sub" id="cardProjectSub">正在读取机型…</small>
-        </div>
-
-        <div class="metric ctl-card" id="cardSample" data-go="sample" role="button" tabindex="0" title="采样与录制">
-          <span class="ctl-head"><span class="ctl-kicker">采样 / 录制</span><span class="ctl-go">›</span></span>
-          <strong class="ctl-val" id="cardRateVal">100 <i>Hz</i></strong>
-          <small class="ctl-sub" id="cardRateSub">实际 --</small>
-          <small class="ctl-sub" id="cardRecordSub">连接后自动录制</small>
-          <span class="ctl-bar"><i id="cardRateBar"></i><em id="cardRateBarText">占用 --</em></span>
-        </div>
-
-        <div class="metric ctl-card" id="cardAnalysis" data-go="analysis" role="button" tabindex="0" title="频谱 / 相图 / 极限环分析">
-          <span class="ctl-head"><span class="ctl-kicker">分析</span><span class="ctl-go">›</span></span>
-          <strong class="ctl-val">频谱 · 相图</strong>
-          <small class="ctl-sub" id="cardAnalysisSub">FFT / 极限环 · 当前窗口</small>
-        </div>
-        </div>
+        <div id="machineCards" class="machine-cards" aria-label="机型与信号源"></div>
       </section>
 
 
@@ -221,7 +205,8 @@
           <div class="row2" style="margin-top:10px">
             <button id="btnRecExport" class="btn primary">导出 CSV</button>
           </div>
-          <button id="btnRecReset" class="btn" type="button" style="width:100%;margin-top:8px" title="只清空当前网页的波形显示；服务器录制继续">重置当前显示波形</button>
+          <button id="btnRecReset" class="btn" type="button" style="width:100%;margin-top:8px" title="只把历史波形从当前窗口隐藏；服务器录制继续，可随时恢复">重置当前显示波形</button>
+          <button id="btnRecRestore" class="btn" type="button" style="width:100%;margin-top:6px" title="把重置时隐藏的历史波形重新加载回来（不清服务器录制）">恢复历史波形</button>
         </div>
       </section>
 
