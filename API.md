@@ -649,6 +649,18 @@ curl -s -X POST $BASE/api/wave/groups/rename \
 curl -s $BASE/api/wave/groups
 ```
 
+### 5.6.1 关闭 / 启用输入源
+
+```bash
+curl -s -X POST http://127.0.0.1:8765/api/sources/n32g003 \
+  -H 'Content-Type: application/json' -d '{"enabled": false}'
+```
+
+- 关闭的源：不再读取、不写新样本（录制里不会出现整行 null）；
+- 它的信号列仍保留在采样集里，历史数据不会因为关闭而重排/丢失；
+- 重新 `{"enabled": true}` 后从当前时刻继续，中间这段在波形上表现为 gap；
+- `/api/sources`、`/api/status` 的 `sources[]` 会返回 `enabled`。
+
 ### 5.7 Pipeline 只读预览（Pipeline v5）
 
 P1 新增两个只读接口，用于新“信号链”页和迁移期的影子对比。**不改变采样行为，也不写任何配置。**
