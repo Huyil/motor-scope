@@ -4888,7 +4888,7 @@
         (src ? '<button class="mc-btn" data-mc-act="connect">' + (connected ? '断开' : '连接') + '</button>' : '') +
         (src ? '<button class="mc-btn" data-mc-act="toggle">' + (off ? '启用' : '关闭') + '</button>' : '') +
         (src && isCh906a(src) ? '<button class="mc-btn write" data-mc-act="write">写入</button>' : '') +
-        (src && src.kind === 'openocd' && prof && prof.source_axf
+        (src && src.kind === 'openocd' && prof && prof.flash && prof.flash.tool
           ? '<button class="mc-btn flash" data-mc-act="flash">烧录</button>' : '') +
         '<button class="mc-btn" data-mc-act="edit">编辑</button>' +
         (src && (S.sources || []).length > 1 ? '<button class="mc-btn danger" data-mc-act="remove">×</button>' : '') +

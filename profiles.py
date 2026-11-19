@@ -433,6 +433,7 @@ def summary(meta: Dict[str, Any], root: str = ROOT) -> Dict[str, Any]:
         "interface": str(meta.get("interface") or ""),
         "source_axf": axf,
         "source_axf_exists": bool(axf and os.path.isfile(axf)),
+        "flash": dict(meta.get("flash") or {}),
         "source_header": host_path(str(src.get("header") or "")),
         "source_svd": host_path(str(src.get("svd") or "")),
         "available": available,
