@@ -525,6 +525,12 @@ views/
 | `GET` | `/api/pipeline` | `{seq, state, runtime}` |
 | `POST` | `/api/pipeline/append` | 唯一配置写入口 |
 | `GET` | `/api/pipeline/history` | `?since=` History |
+| `POST` | `/api/pipeline/append` | 唯一配置写入口（需 `--pipeline-log`） |
+| `POST` | `/api/pipeline/undo` | 追加反向事件（需 `--pipeline-log`） |
+| `GET` | `/api/samples/blocks` | `?device=&since=&limit=` 原始块（需 `--pipeline-store`） |
+| `GET` | `/api/recordings` | 录制列表 / 当前状态（需 `--pipeline-store`） |
+| `POST` | `/api/recordings/start` · `/stop` | 开始 / 停止录制 |
+| `GET` | `/api/recordings/<id>` | 回放：meta + 每设备块 |
 | `POST` | `/api/pipeline/undo` | 追加反向事件 |
 | `GET` | `/api/samples/blocks` | `?device=&since=` 原始块 |
 | `GET` | `/api/frames` | `?since=` 补帧（SSE 断线） |
