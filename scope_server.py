@@ -51,6 +51,8 @@ import screenshot
 import usb_devices
 import wave_groups
 from pipeline import api as pipeline_api
+from pipeline.history import ConflictError as PipelineConflict
+from pipeline.store import SampleBlock
 from record_cache import RecordCache
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1572,6 +1574,7 @@ class SourceWorker(threading.Thread):
                 if len(values) != len(signals):
                     raise RuntimeError("source %s read returned %d/%d" % (
                         inst.id, len(values), len(signals)))
+                t_ms = (t0 - app.sampler.epoch) * 1000.0
                 with inst.lock:
                     if backend is not inst.backend or not inst.connected:
                         continue
@@ -1579,13 +1582,26 @@ class SourceWorker(threading.Thread):
                     for sig, val in zip(signals, values):
                         inst.last_values[sig.key] = val
                     inst._rate_n += 1
-                    inst.last_t = (t0 - app.sampler.epoch) * 1000.0
+                    inst.last_t = t_ms
                     if inst.started_at_ms is None:
                         inst.started_at_ms = inst.last_t
                     if t0 - inst._rate_t0 >= 1.0:
                         inst.rate_actual = inst._rate_n / (t0 - inst._rate_t0)
                         inst._rate_t0 = t0
                         inst._rate_n = 0
+                store = getattr(app, "sample_store", None)
+                if store is not None:
+                    try:
+                        last_seq = store.latest_seq(inst.id)
+                        seq = max(int(getattr(inst, "_block_seq", 0)), last_seq) + 1
+                        inst._block_seq = seq
+                        store.append(SampleBlock(
+                            device=inst.id, seq=seq, t0_ms=t_ms,
+                            dt_us=int(1e6 / max(0.1, inst.rate)),
+                            signals=[s.key for s in signals],
+                            values=[[int(v)] for v in values]))
+                    except Exception as exc:
+                        app.add_log("SampleStore 追加失败: %s" % exc)
             except Exception as exc:
                 # 断开/切换源时在途 read 拿到的是 socket 已关闭或后端已被替换；
                 # 这是收尾，不是故障，不写 inst.error。
@@ -2190,6 +2206,7 @@ class SourceManager:
         if not self.primary_id:
             self.primary_id = sid
         self._save_workspace()
+        self.app.sync_pipeline_from_runtime()
         self.app.add_log("新增输入源: %s（%s）" % (inst.label, sid))
         return {"ok": True, "source": inst.status(),
                 "sources": [s.status() for s in self.sources.values()],
@@ -2211,6 +2228,7 @@ class SourceManager:
         if payload.get("color"):
             inst.color = str(payload["color"])
         self._save_workspace()
+        self.app.sync_pipeline_from_runtime()
         return {"ok": True, "source": inst.status(),
                 "sources": [s.status() for s in self.sources.values()]}
 
@@ -2225,6 +2243,7 @@ class SourceManager:
             self.primary_id = next(iter(self.sources), "")
         self._apply_signals(self._flat_signals(), self._fusion_rate(), persist=True)
         self._sync_app_primary()
+        self.app.sync_pipeline_from_runtime()
         self.app.add_log("移除输入源: %s（%s）" % (inst.label, sid))
         return {"ok": True, "sources": [s.status() for s in self.sources.values()]}
 
@@ -2263,6 +2282,7 @@ class SourceManager:
         if inst.id == self.primary_id:
             self._sync_app_primary()
         self._apply_signals(self._flat_signals(), self._fusion_rate(), persist=True)
+        self.app.sync_pipeline_from_runtime()
         return {"ok": True, "source": inst.status(),
                 "sources": [s.status() for s in self.sources.values()]}
 
@@ -2738,8 +2758,50 @@ class App:
         # 多源工作区：不存在时自动从当前机型 + sampler.json 迁移。
         self.manager = SourceManager(self)
         self.manager.initialize()
-        # Pipeline v5：默认只读快照；事件日志在 P2 才接线，避免改变现有行为。
+        # Pipeline v5：默认只读快照；--pipeline-log 才启用事件日志。
         self.pipeline_history = None
+        if getattr(args, "pipeline_log", False):
+            try:
+                from pipeline.history import PipelineHistory
+                from pipeline import adapter as pipeline_adapter
+                from pipeline import migrate as pipeline_migrate
+                self.pipeline_history = PipelineHistory(os.path.join(HERE, "runtime"))
+                if self.pipeline_history.seq == 0:
+                    state = pipeline_adapter.from_manager(self.manager, self)
+                    res = pipeline_migrate.seed_history(
+                        self.pipeline_history, state, actor="migrate")
+                    self.add_log("Pipeline 日志初始化: %s" % res)
+                else:
+                    self.add_log("Pipeline 日志已加载: seq %d" % self.pipeline_history.seq)
+            except Exception as exc:
+                self.pipeline_history = None
+                self.add_log("Pipeline 日志启用失败: %s" % exc)
+        # P3：SampleStore + Recorder（默认关闭，避免改变现有录制链路）
+        self.sample_store = None
+        self.recorder = None
+        if getattr(args, "pipeline_store", False):
+            try:
+                from pipeline.store import SampleStore
+                from pipeline.recorder import Recorder
+                self.sample_store = SampleStore()
+                self.recorder = Recorder(os.path.join(HERE, "runtime"))
+                threading.Thread(target=self._recorder_loop, daemon=True,
+                                 name="pipeline-recorder").start()
+                self.add_log("Pipeline SampleStore/Recorder 已启用")
+            except Exception as exc:
+                self.sample_store = None
+                self.recorder = None
+                self.add_log("Pipeline SampleStore 启用失败: %s" % exc)
+
+    def _recorder_loop(self) -> None:
+        while getattr(self, "running", False):
+            rec = getattr(self, "recorder", None)
+            if rec is not None and rec.active:
+                try:
+                    rec.pump()
+                except Exception as exc:
+                    self.add_log("Recorder pump 失败: %s" % exc)
+            time.sleep(0.05)
 
     # ---- 机型工程 ----
     # ---- 分享链接：保存一份前端快照，GET 时原样返回 ----
@@ -4168,9 +4230,86 @@ class App:
         """GET /api/pipeline：只读的 Pipeline 文档 + Runtime 摘要。"""
         return pipeline_api.pipeline_payload(self)
 
+    def sync_pipeline_from_runtime(self, actor: str = "legacy") -> None:
+        """把旧 UI/旧 API 的写路径同步成 Pipeline 事件（--pipeline-log 时）。"""
+        hist = getattr(self, "pipeline_history", None)
+        if hist is None:
+            return
+        try:
+            from pipeline import adapter as pipeline_adapter
+            from pipeline import migrate as pipeline_migrate
+            state = pipeline_adapter.from_manager(self.manager, self)
+            events = pipeline_migrate.diff_events(hist.state, state)
+            if events:
+                hist.append(events, actor=actor)
+                self.add_log("Pipeline 同步: %d 个事件 -> seq %d" % (len(events), hist.seq))
+        except Exception as exc:
+            self.add_log("Pipeline 同步失败: %s" % exc)
+
     def pipeline_history_payload(self, since: int = 0,
                                  limit: int = 200) -> Dict[str, Any]:
         return pipeline_api.pipeline_history_payload(self, since=since, limit=limit)
+
+    def samples_payload(self, device: str = "", since: int = 0,
+                        limit: int = 1000) -> Dict[str, Any]:
+        store = getattr(self, "sample_store", None)
+        if store is None:
+            raise RuntimeError("SampleStore 未启用（启动加 --pipeline-store）")
+        if device:
+            blocks, overrun = store.read_since(device, int(since), int(limit))
+            return {"ok": True, "device": device,
+                    "blocks": [b.to_dict() for b in blocks],
+                    "overrun": bool(overrun), "stats": store.stats()}
+        out: Dict[str, Any] = {}
+        for sid in (getattr(self.manager, "sources", {}) or {}):
+            blocks, overrun = store.read_since(sid, int(since), int(limit))
+            out[sid] = {"blocks": [b.to_dict() for b in blocks],
+                        "overrun": bool(overrun)}
+        return {"ok": True, "devices": out, "stats": store.stats()}
+
+    def recordings_payload(self) -> Dict[str, Any]:
+        rec = getattr(self, "recorder", None)
+        if rec is None:
+            raise RuntimeError("Recorder 未启用（启动加 --pipeline-store）")
+        current = rec.current
+        return {"ok": True, "active": bool(rec.active),
+                "current": current.to_dict() if current else None,
+                "items": [r.to_dict() for r in rec.list()],
+                "stats": rec.stats()}
+
+    def recording_start(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        rec = getattr(self, "recorder", None)
+        store = getattr(self, "sample_store", None)
+        if rec is None or store is None:
+            raise RuntimeError("Recorder 未启用（启动加 --pipeline-store）")
+        devices = list((getattr(self.manager, "sources", {}) or {}).keys())
+        signals = []
+        for inst in (getattr(self.manager, "sources", {}) or {}).values():
+            for sig in getattr(inst, "signals", None) or []:
+                signals.append(sig.to_dict())
+        seq = int(getattr(getattr(self, "pipeline_history", None), "seq", 0) or 0)
+        meta = {"pipeline_seq": seq, "runtime_seq": seq,
+                "devices": devices, "signals": signals, "filters": []}
+        meta.update({k: v for k, v in (payload or {}).items()
+                     if k in ("label", "note")})
+        r = rec.start(store, meta)
+        return {"ok": True, "recording": r.to_dict()}
+
+    def recording_stop(self) -> Dict[str, Any]:
+        rec = getattr(self, "recorder", None)
+        if rec is None:
+            raise RuntimeError("Recorder 未启用（启动加 --pipeline-store）")
+        r = rec.stop()
+        return {"ok": True, "recording": r.to_dict() if r else None}
+
+    def recording_load(self, recording_id: str) -> Dict[str, Any]:
+        rec = getattr(self, "recorder", None)
+        if rec is None:
+            raise RuntimeError("Recorder 未启用（启动加 --pipeline-store）")
+        r, blocks = rec.load(recording_id)
+        return {"ok": True, "recording": r.to_dict(),
+                "blocks": {dev: [b.to_dict() for b in items]
+                           for dev, items in blocks.items()}}
 
     def config_payload(self) -> Dict[str, Any]:
         """只读配置：扁平 signals + 每源状态，兼容旧 signals/rate。"""
@@ -4630,6 +4769,7 @@ class App:
         res = manager.apply_config(payload)
         if res.get("unchanged"):
             return res
+        self.sync_pipeline_from_runtime()
         if self.sampler.recorder.active:
             try:
                 self.sampler.recorder.set_signals(self.sampler.signals)
@@ -5316,6 +5456,30 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(self.app.load_reginfo(model))
             if path == "/api/pipeline":
                 return self._json(self.app.pipeline_payload())
+            if path == "/api/samples/blocks":
+                qs = parse_qs(urlparse(self.path).query)
+                try:
+                    since = int((qs.get("since") or ["0"])[0] or 0)
+                    limit = int((qs.get("limit") or ["1000"])[0] or 1000)
+                except (TypeError, ValueError):
+                    return self._json({"ok": False, "error": "since/limit 必须是整数"}, 400)
+                try:
+                    return self._json(self.app.samples_payload(
+                        (qs.get("device") or [""])[0], since, limit))
+                except RuntimeError as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 400)
+            if path == "/api/recordings":
+                try:
+                    return self._json(self.app.recordings_payload())
+                except RuntimeError as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 400)
+            if path.startswith("/api/recordings/"):
+                rid = path[len("/api/recordings/"):].strip("/")
+                if rid:
+                    try:
+                        return self._json(self.app.recording_load(rid))
+                    except (RuntimeError, KeyError, ValueError) as exc:
+                        return self._json({"ok": False, "error": str(exc)}, 404)
             if path == "/api/pipeline/history":
                 qs = parse_qs(urlparse(self.path).query)
                 try:
@@ -5552,6 +5716,36 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(fn(payload))
                 except (RuntimeError, ValueError) as exc:
                     return self._json({"ok": False, "error": str(exc)}, 400)
+            if path == "/api/recordings/start":
+                try:
+                    return self._json(self.app.recording_start(payload))
+                except (RuntimeError, ValueError) as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 400)
+            if path == "/api/recordings/stop":
+                try:
+                    return self._json(self.app.recording_stop())
+                except (RuntimeError, ValueError) as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 400)
+            if path == "/api/pipeline/append":
+                if getattr(self.app, "pipeline_history", None) is None:
+                    return self._json({"ok": False, "error": "Pipeline 写入口未启用（启动加 --pipeline-log）"}, 403)
+                try:
+                    return self._json(pipeline_api.pipeline_append_payload(self.app, payload))
+                except PipelineConflict as exc:
+                    return self._json({"ok": False, "code": exc.code,
+                                       "conflict": exc.conflict, "error": str(exc)}, 409)
+                except (ValueError, KeyError) as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 422)
+            if path == "/api/pipeline/undo":
+                if getattr(self.app, "pipeline_history", None) is None:
+                    return self._json({"ok": False, "error": "Pipeline 写入口未启用（启动加 --pipeline-log）"}, 403)
+                try:
+                    return self._json(pipeline_api.pipeline_undo_payload(self.app, payload))
+                except PipelineConflict as exc:
+                    return self._json({"ok": False, "code": exc.code,
+                                       "conflict": exc.conflict, "error": str(exc)}, 409)
+                except (ValueError, KeyError) as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 422)
             if path == "/api/config":
                 res = self.app.apply_config(payload)
                 if res.get("unchanged"):
@@ -5779,6 +5973,10 @@ def parse_args(argv: Optional[Sequence[str]] = None):
     ap.add_argument("--record-cache-keep", type=int, default=24,
                     help="保留最近多少个历史录制会话（默认 24；已固定的会话不计数）")
     ap.add_argument("--no-record-cache", action="store_true", help="关闭服务端录制缓存")
+    ap.add_argument("--pipeline-log", action="store_true",
+                    help="启用 Pipeline v5 事件日志（默认只读快照；会写 runtime/pipeline.log.jsonl）")
+    ap.add_argument("--pipeline-store", action="store_true",
+                    help="启用 Pipeline v5 SampleStore/Recorder（默认关闭；录制写 runtime/.recordings）")
     ap.add_argument("--verbose", action="store_true", help="打印 OpenOCD / HTTP 日志")
     return ap.parse_args(argv)
 

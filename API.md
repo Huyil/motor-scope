@@ -687,6 +687,60 @@ curl -s 'http://127.0.0.1:8765/api/pipeline/history?since=0&limit=200'
 - `GET /api/pipeline/history` 在 `live` 模式返回空数组，`log` 模式返回最近事件（含 `prev`）；
 - 当前没有 `POST /api/pipeline/append` 路由；写入要等 P2 的显式开关。
 
+### 5.8 Pipeline 写入 / 样本 / 录制（P2 / P3）
+
+这三个能力默认关闭，启动时显式加开关：
+
+```bash
+python scope_server.py --sim-connect --pipeline-log --pipeline-store
+```
+
+| 开关 | 作用 | 落盘 |
+|---|---|---|
+| `--pipeline-log` | 启用 Pipeline 事件日志与 `POST /api/pipeline/append` | `runtime/pipeline.log.jsonl` + `pipeline.snapshot.json` |
+| `--pipeline-store` | 启用 SampleStore（每设备块流）与 Recorder | `runtime/.recordings/<id>/` |
+
+**写入（需要 `--pipeline-log`）**
+
+```bash
+curl -s -X POST http://127.0.0.1:8765/api/pipeline/append \
+  -H 'Content-Type: application/json' \
+  -d '{"base_seq":42,"actor":"agent","events":[
+        {"op":"signal.update","id":"sig_mcu1_motor_rpm","body":{"rate":100}}]}'
+```
+
+- 成功返回 `{ok, seq, state, runtime, summary, append}`；
+- 同节点同字段被并发改过 → `409`，`conflict` 带 `id/path/server/client/event_seq`；
+- 校验失败 → `422`；
+- 撤销：`POST /api/pipeline/undo {"seq": 43}`，追加反向事件，不删历史。
+
+**样本块（需要 `--pipeline-store`）**
+
+```bash
+curl -s 'http://127.0.0.1:8765/api/samples/blocks?device=ch906a&since=0&limit=5'
+```
+
+返回 `{ok, device, blocks:[{device,seq,t0_ms,dt_us,signals,values}], overrun, stats}`。
+`values` 与 `signals` 一一对应，是原始字；`overrun:true` 表示消费者落后到环形缓冲之外，
+不是“没数据”。
+
+**录制（需要 `--pipeline-store`）**
+
+```bash
+curl -s -X POST http://127.0.0.1:8765/api/recordings/start -d '{}'
+curl -s -X POST http://127.0.0.1:8765/api/recordings/stop  -d '{}'
+curl -s http://127.0.0.1:8765/api/recordings
+curl -s http://127.0.0.1:8765/api/recordings/<id>
+```
+
+- `start` 冻结 `meta.json`（pipeline_seq / runtime_seq / signals / filters / devices），之后不再改写；
+- `pump` 由服务端后台线程每 50ms 搬运一次，不抽样、不合并；
+- 游标 overrun 时把 `{device, dropped, at}` 写进 `meta.overruns`，不静默丢；
+- `GET /api/recordings/<id>` 返回 meta + 每设备块列表，用于回放/导出。
+
+> 硬件测试只允许 H7-TOOL：`MOTORSCOPE_HW=1 MOTORSCOPE_PROBE=h7tool`；
+> 其他探针会被 `tests/hw_guard.py` 强制跳过。
+
 ## 6. Agent 轮询模板
 
 ```text

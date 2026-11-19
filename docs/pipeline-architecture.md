@@ -5,9 +5,9 @@
 > 一句话：**两份只追加的日志**——配置日志 **Pipeline** 与样本日志 **SampleStore**；
 > **Runtime** 是 Pipeline 编译出的类型化数据流；波形、录制、回放都是样本日志的投影。
 >
-> **实现进度（2026-11-19）**：P1 只读切片已落地——`pipeline/`（model / history / compile / adapter / api）、
-> `GET /api/pipeline`、顶栏「链路」只读抽屉；采样与波形渲染未改。硬件测试只允许 H7-TOOL，
-> 入口是 `tests/hw_guard.py`（默认跳过，其他探针强制跳过）。
+> **实现进度（2026-11-19）**：P1 只读 + P2 日志/append/可编辑抽屉 + P3 SampleStore/Recorder 已落地；
+> 渲染三修（时间桶 / 断点断线 / 稳定右边界）已进 `web/app.js`。P2/P3 默认关闭，启动加
+> `--pipeline-log` / `--pipeline-store`。硬件测试只允许 H7-TOOL，入口是 `tests/hw_guard.py`。
 
 ![信号链](pipeline-ui-overview.png)
 
@@ -626,8 +626,8 @@ x = (t - window_start) / window_ms * canvas_width
 | 400 s 历史 | 960k | 时间桶抽稀 + 只在 dirty 时重绘 |
 | 200 Hz 实时 | 每帧 ~3.3 个新点/通道 | 60 fps 合并绘制，不按样本触发重绘 |
 
-> 现有的 `XOf(t)` 已经是时间映射（`web/app.js`），`rawEnvelope` 也已经按绝对时间分桶；
-> 需要补的是 `tracePoints` 的按点数分桶、断点断线、以及右边界不要绑 `lastT`。
+> 已落地：`tracePoints` 改为按时间桶抽稀、断点处切段不连线、右边界改用 `liveEndMs()` 显示时钟；
+> `XOf(t)` 与 `rawEnvelope` 保持原样。
 
 > 可交互验证：[`render-200hz-demo.html`](render-200hz-demo.html)（200 Hz + 抖动 + 1.2 s 断点 + 15 Hz 慢源；
 > 切换 200/100/50/20 Hz，窗口宽度始终 20 s）。
@@ -648,6 +648,28 @@ WCH-LinkE / J-Link / ST-Link / 通用 CMSIS-DAP——这些探针没有经过这
 
 ---
 
+### 10.6 现在怎么跑
+
+```bash
+# 只读链路（默认，不改变现有行为）
+python scope_server.py --sim-connect
+
+# 可编辑链路 + 事件日志
+python scope_server.py --sim-connect --pipeline-log
+
+# 再加 SampleStore / Recorder（无损块流）
+python scope_server.py --sim-connect --pipeline-log --pipeline-store
+```
+
+硬件测试（只允许 H7-TOOL）：
+
+```bash
+MOTORSCOPE_HW=1 MOTORSCOPE_PROBE=h7tool \
+  python -m unittest discover -s tests -p 'test_hw_*.py' -v
+```
+
+---
+
 ## 11. 迁移路线
 
 原则：**绞杀者模式**，新模块并行上线，开关控制，每阶段可回滚。
@@ -655,9 +677,9 @@ WCH-LinkE / J-Link / ST-Link / 通用 CMSIS-DAP——这些探针没有经过这
 | 阶段 | 内容 | 验收 | 回滚 |
 |---|---|---|---|
 | **P0 观测**（1–2d） | 给所有写路径打点：谁、写了哪份文件、seq/摘要；跑绿现有测试；录一天真实操作 | 能还原任意一次覆盖的前后现场 | 无行为变化 |
-| **P1 日志影子**（2–3d） | `pipeline/history.py` + `model.py` 从旧状态构建第一批事件；`GET /api/pipeline` 只读；旧状态每变一次就 shadow-fold，diff 报警 | 连续操作 30 min，shadow diff 恒为空 | 关闭 `/api/pipeline` |
-| **P2 控制面接管**（3–4d） | `append` 上线；旧写端点变适配器；删 `_save_legacy_primary` / `_sync_app_primary`；旧的 `config.json` 转只读 | 两标签页改不同设备不冲突；同字段 409；重启 seq 连续；迁移一次成功 | 保留 legacy 镜像一个版本（只写不读） |
-| **P3 SampleStore + Recorder**（3–5d） | SampleBlock 存储 + 游标；Recorder 无损；Frame 投影；旧 `/api/history` 适配 | 录制块数 = 采样块数；200 Hz 下 0 丢块；回放精度到块 | 开关切回旧 history |
+| **P1 日志影子**（2–3d）✅ | `pipeline/history.py` + `model.py` 从旧状态构建第一批事件；`GET /api/pipeline` 只读；旧状态每变一次就 shadow-fold，diff 报警 | 连续操作 30 min，shadow diff 恒为空 | 关闭 `/api/pipeline` |
+| **P2 控制面接管**（3–4d）◐ | `append`/`undo`/日志/可编辑抽屉已上线；旧写端点保留并镜像成事件（`sync_pipeline_from_runtime`）；`_save_legacy_primary` / `_sync_app_primary` 留到 P5 删 | 两标签页改不同设备不冲突；同字段 409；重启 seq 连续；迁移一次成功 | 保留 legacy 镜像一个版本（只写不读） |
+| **P3 SampleStore + Recorder**（3–5d）◐ | 模块/API/worker 接线完成（`--pipeline-store`）；默认关闭，旧 `record_cache` 仍是主录制；Frame 投影待接 | 录制块数 = 采样块数；200 Hz 下 0 丢块；回放精度到块 | 开关切回旧 history |
 | **P4 前端信号链**（4–6d） | 新页面 + 检视器；`S.rows` 改 selector；localStorage 只留偏好；删回显逻辑 | 每行摘要与 `/api/pipeline` 一致；换浏览器/刷新一致 | 旧页面保留一个版本 |
 | **P5 清理**（2–3d） | 删 `App` 单例、`Sampler`、`SourceManager`、旧 config 端点 | 全测试绿；`grep` 不到“主源回退”；文档同步 | git revert |
 

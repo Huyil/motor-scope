@@ -104,6 +104,10 @@
     virtualSeq: 0,
     samples: [],
     lastT: 0,
+    // 实时窗口右端的显示时钟：lastT 是最后一个样本，liveEnd 用来平滑推进，
+    // 避免 SSE 批次晚到时整条波形横跳。
+    liveEnd: 0,
+    liveEndAt: 0,
     displaySince: 0,
     status: null,
     source: { kind: 'none', connected: false },
@@ -4384,7 +4388,11 @@
     const arr = Array.from(map.values()).sort((a, b) => a[0] - b[0]);
     S.samples = arr;
     S.measure.key = '';
-    if (arr.length) S.lastT = Math.max(S.lastT, arr[arr.length - 1][0]);
+    if (arr.length) {
+      S.lastT = Math.max(S.lastT, arr[arr.length - 1][0]);
+      S.liveEnd = S.lastT;
+      S.liveEndAt = performance.now();
+    }
     pruneSamples();
     syncAutoFullRange();
     S.dirty = true;
@@ -4405,6 +4413,10 @@
       S.lastT = t;
     }
     S.sampleCountSeen += batch.length;
+    if (S.lastT > 0) {
+      S.liveEnd = S.lastT;
+      S.liveEndAt = performance.now();
+    }
     pruneSamples();
     syncAutoFullRange();
     S.dirty = true;
@@ -4419,6 +4431,16 @@
 
   function latestSample() {
     return S.samples.length ? S.samples[S.samples.length - 1] : null;
+  }
+
+  // 实时窗口右端：以最后一个样本为锚点，用显示时钟平滑推进（最多 500ms）。
+  // 数据晚到就晚画，整条波形不会因为一批 SSE 晚到而横跳。
+  function liveEndMs() {
+    if (S.paused) return S.pauseAt || S.lastT;
+    const anchor = (Number.isFinite(S.liveEnd) && S.liveEnd > 0) ? S.liveEnd : S.lastT;
+    const at = Number.isFinite(S.liveEndAt) ? S.liveEndAt : 0;
+    const lead = at ? Math.min(500, Math.max(0, performance.now() - at)) : 0;
+    return anchor + lead;
   }
 
   function channelValue(row, vals) {
@@ -4587,7 +4609,7 @@
 
   function tableWindow() {
     if (S.view && isFinite(S.view.start) && isFinite(S.view.end)) return [S.view.start, S.view.end];
-    const end = S.paused ? (S.pauseAt || S.lastT) : S.lastT;
+    const end = liveEndMs();
     return [end - S.windowSec * 1000, end];
   }
 
@@ -7729,7 +7751,7 @@
   function applyFollowLeftDrag(t, bounds) {
     const end = (S.view && isFinite(S.view.end))
       ? S.view.end
-      : (S.paused ? (S.pauseAt || S.lastT) : S.lastT);
+      : liveEndMs();
     const avail = Math.max(0.5, (end - bounds.first) / 1000);
     const span = clamp((end - t) / 1000, 0.5, avail);
     setWindowSec(span, { max: avail, save: false });
@@ -8033,7 +8055,7 @@
     const pw = Math.max(10, W - pad.l - pad.r);
     const ph = Math.max(10, H - pad.t - pad.b);
     if (!S.chartFollow && S.chartRightLock) syncChartRightLock();
-    let end = S.paused ? (S.pauseAt || S.lastT) : S.lastT;
+    let end = liveEndMs();
     let start = end - S.windowSec * 1000;
     if (!S.chartFollow) {
       // overview：使用用户框选的历史窗口（自动 clamp 到当前可用历史）
@@ -8214,43 +8236,103 @@
     const visibleSamples = Math.max(0, i1 - i0);
     const decimate = visibleSamples > Math.max(1, pw) * 2.5;
     const XOf = (t) => x0 + ((t - start) / Math.max(1, end - start)) * pw;
-    function tracePoints(row, pane) {
-      const pts = [];
+    // 断点阈值：3× 中位采样间隔（至少 50ms）。200Hz 约 15ms，15Hz 约 200ms。
+    function rowGapMs() {
+      const n = Math.min(160, i1 - i0);
+      if (n < 6) return 0;
+      const ds = [];
+      for (let i = i1 - n + 1; i < i1; i++) {
+        const d = series[i][0] - series[i - 1][0];
+        if (d > 0) ds.push(d);
+      }
+      if (ds.length < 4) return 0;
+      ds.sort((a, b) => a - b);
+      return Math.max(50, ds[ds.length >> 1] * 3);
+    }
+
+    // 按时间分桶抽稀（不是按样本数）：同一时间桶的 min/max 不会因为速率变化
+    // 而重新分组；断点处直接切成独立段，渲染时不会跨断点连线。
+    function traceSegments(row, pane) {
+      const gapMs = rowGapMs();
+      const rawSegs = [];
+      let cur = [];
+      let prevT = null;
+      for (let i = i0; i < i1; i++) {
+        const v = plotValue(row, series[i][1], pane);
+        if (v === null || !isFinite(v)) {
+          if (cur.length) { rawSegs.push(cur); cur = []; }
+          prevT = null;
+          continue;
+        }
+        const t = series[i][0];
+        if (prevT !== null && gapMs && t - prevT > gapMs) {
+          if (cur.length) rawSegs.push(cur);
+          cur = [];
+        }
+        cur.push([t, v]);
+        prevT = t;
+      }
+      if (cur.length) rawSegs.push(cur);
+
       if (!decimate || visibleSamples <= 2) {
-        for (let i = i0; i < i1; i++) {
-          const v = plotValue(row, series[i][1], pane);
-          if (v === null || !isFinite(v)) continue;
-          pts.push([XOf(series[i][0]), pane.Y(v)]);
+        return rawSegs.map((seg) => seg.map(([t, v]) => [XOf(t), pane.Y(v)]));
+      }
+      const bucketMs = Math.max(1e-6, (end - start) / Math.max(1, Math.round(pw)));
+      return rawSegs.map((seg) => {
+        const bins = new Map();
+        for (const [t, v] of seg) {
+          const k = Math.floor((t - start) / bucketMs);
+          let b = bins.get(k);
+          if (!b) bins.set(k, { minT: t, maxT: t, minV: v, maxV: v });
+          else {
+            if (v < b.minV) { b.minV = v; b.minT = t; }
+            if (v > b.maxV) { b.maxV = v; b.maxT = t; }
+          }
+        }
+        const keys = Array.from(bins.keys()).sort((a, b) => a - b);
+        const pts = [];
+        for (const k of keys) {
+          const b = bins.get(k);
+          if (b.minT === b.maxT) pts.push([XOf(b.minT), pane.Y(b.minV)]);
+          else if (b.minT <= b.maxT) {
+            pts.push([XOf(b.minT), pane.Y(b.minV)]);
+            pts.push([XOf(b.maxT), pane.Y(b.maxV)]);
+          } else {
+            pts.push([XOf(b.maxT), pane.Y(b.maxV)]);
+            pts.push([XOf(b.minT), pane.Y(b.minV)]);
+          }
         }
         return pts;
-      }
-      const buckets = Math.max(1, Math.round(pw));
-      const per = visibleSamples / buckets;
-      const add = (i) => {
-        const v = plotValue(row, series[i][1], pane);
-        if (v === null || !isFinite(v)) return;
-        const x = XOf(series[i][0]);
-        const y = pane.Y(v);
-        const p = pts[pts.length - 1];
-        if (p && Math.abs(p[0] - x) < 0.01 && Math.abs(p[1] - y) < 0.01) return;
-        pts.push([x, y]);
-      };
-      for (let b = 0; b < buckets; b++) {
-        const a = i0 + Math.floor(b * per);
-        const z = Math.min(i1, i0 + Math.floor((b + 1) * per));
-        let minI = -1, maxI = -1, minV = Infinity, maxV = -Infinity;
-        for (let i = a; i < z; i++) {
-          const v = plotValue(row, series[i][1], pane);
-          if (v === null || !isFinite(v)) continue;
-          if (v < minV) { minV = v; minI = i; }
-          if (v > maxV) { maxV = v; maxI = i; }
+      });
+    }
+
+    // 兼容旧调用：fill / 均线只取最长的一段，避免跨断点填充。
+    function tracePoints(row, pane) {
+      const segs = traceSegments(row, pane);
+      let best = [];
+      for (const seg of segs) if (seg.length > best.length) best = seg;
+      return best;
+    }
+
+    // 断点灰带：只画视觉提示，不参与数据。
+    function drawGapBands(pane) {
+      const gapMs = rowGapMs();
+      if (!gapMs) return;
+      let prevT = null;
+      for (let i = i0; i < i1; i++) {
+        const t = series[i][0];
+        if (prevT !== null && t - prevT > gapMs) {
+          const x1 = XOf(prevT), x2 = XOf(t);
+          ctx.fillStyle = 'rgba(251,77,103,.045)';
+          ctx.fillRect(x1, pane.top, Math.max(1, x2 - x1), pane.h);
         }
-        if (minI < 0) continue;
-        if (minI === maxI) add(minI);
-        else if (minI < maxI) { add(minI); add(maxI); }
-        else { add(maxI); add(minI); }
+        prevT = t;
       }
-      return pts;
+      if (prevT !== null && end - prevT > gapMs) {
+        const x1 = XOf(prevT), x2 = XOf(end);
+        ctx.fillStyle = 'rgba(251,77,103,.045)';
+        ctx.fillRect(x1, pane.top, Math.max(1, x2 - x1), pane.h);
+      }
     }
 
     // 均线：对每个可见样本做 1~5s 因果滑动平均（窗口随像素/时长扩展），
@@ -8394,38 +8476,43 @@
 
     // traces
     for (const pane of panes) {
+      drawGapBands(pane);
       for (const row of pane.rows) {
         const isPrimary = pane.primary && row.id === pane.primary.id;
         const alpha = alphaFor(row);
-        const pts = tracePoints(row, pane);
+        const segs = traceSegments(row, pane);
         const mean = smoothMean(row, pane);
-        if (!pts.length && !mean) continue;
-        const env = decimate ? rawEnvelope(row, pane) : null;
-        const data = {
-          mode: S.renderMode,
-          color: row.color,
-          alpha,
-          isPrimary,
-          focus: !!focus,
-          glow: !!S.glow,
-          width: widthFor(row),
-          step: !!row.step,
-          raw: pts,
-          mean,
-          env,
-          decimate,
-          x0, pw,
-          paneTop: pane.top,
-          paneHeight: pane.h,
-          row, pane,
-        };
-        if (window.MSRenderModes) {
-          window.MSRenderModes.draw(ctx, data);
-        } else {
+        if (!segs.length && !mean) continue;
+        // 多段时不做跨段包络/均线，避免把断点两侧连起来。
+        const env = decimate && segs.length === 1 ? rawEnvelope(row, pane) : null;
+        const drawOne = (raw) => {
+          const data = {
+            mode: S.renderMode,
+            color: row.color,
+            alpha,
+            isPrimary,
+            focus: !!focus,
+            glow: !!S.glow,
+            width: widthFor(row),
+            step: !!row.step,
+            raw,
+            mean: segs.length === 1 ? mean : null,
+            env,
+            decimate,
+            x0, pw,
+            paneTop: pane.top,
+            paneHeight: pane.h,
+            row, pane,
+          };
+          if (window.MSRenderModes) {
+            window.MSRenderModes.draw(ctx, data);
+            return;
+          }
           // 保险：render-core.js 未加载时退回原始折线
+          if (!raw.length) return;
           ctx.beginPath();
           let started = false, prevY = 0;
-          for (const p of pts) {
+          for (const p of raw) {
             const x = p[0], y = p[1];
             if (!started) { ctx.moveTo(x, y); started = true; }
             else if (row.step) { ctx.lineTo(x, prevY); ctx.lineTo(x, y); }
@@ -8439,6 +8526,11 @@
             ctx.lineCap = 'round';
             ctx.stroke();
           }
+        };
+        if (segs.length) {
+          for (const seg of segs) drawOne(seg);
+        } else {
+          drawOne([]);
         }
       }
     }

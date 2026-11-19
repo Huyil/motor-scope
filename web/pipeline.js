@@ -17,6 +17,8 @@
 
   let last = null;
   let open = false;
+  let editable = false;
+  const drafts = new Map();
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
@@ -66,6 +68,34 @@
     return out;
   }
 
+  function nodeControls(kind, node) {
+    if (!editable) return '';
+    const id = esc(node.id);
+    const checked = node.enabled === false ? '' : ' checked';
+    if (kind === 'device') {
+      return `<label class="pl-edit"><input type="checkbox" data-node="${id}" data-kind="device" data-field="enabled"${checked}> 启用</label>`;
+    }
+    if (kind === 'signal') {
+      return `<label class="pl-edit">速率 <input type="number" min="1" max="300" step="1" value="${Number(node.rate) || 100}" data-node="${id}" data-kind="signal" data-field="rate"> Hz</label>` +
+        `<label class="pl-edit"><input type="checkbox" data-node="${id}" data-kind="signal" data-field="enabled"${checked}> 启用</label>`;
+    }
+    if (kind === 'filter') {
+      const ops = node.ops || [];
+      const scale = (ops.find((o) => o.op === 'scale') || {}).k;
+      const offset = (ops.find((o) => o.op === 'offset') || {}).b;
+      return `<label class="pl-edit">比例 <input type="number" step="any" value="${scale == null ? 1 : scale}" data-node="${id}" data-kind="filter" data-field="scale"></label>` +
+        `<label class="pl-edit">偏移 <input type="number" step="any" value="${offset == null ? 0 : offset}" data-node="${id}" data-kind="filter" data-field="offset"></label>` +
+        `<label class="pl-edit">单位 <input type="text" value="${esc(node.unit || '')}" data-node="${id}" data-kind="filter" data-field="unit"></label>`;
+    }
+    if (kind === 'wave') {
+      return `<label class="pl-edit">渲染 <select data-node="${id}" data-kind="wave" data-field="render">` +
+        `<option value="wave"${node.render !== 'table' ? ' selected' : ''}>波形</option>` +
+        `<option value="table"${node.render === 'table' ? ' selected' : ''}>表格</option></select></label>` +
+        `<label class="pl-edit"><input type="checkbox" data-node="${id}" data-kind="wave" data-field="enabled"${checked}> 启用</label>`;
+    }
+    return '';
+  }
+
   function detail(kind, state) {
     const rows = [];
     if (kind === 'device') {
@@ -75,7 +105,7 @@
           d.id, d.driver, d.profile ? 'profile=' + d.profile : '',
           conn.serial ? 'S/N ' + conn.serial : '',
           d.enabled === false ? 'disabled' : '',
-        ].filter(Boolean).join(' · ')]);
+        ].filter(Boolean).join(' · '), nodeControls('device', d)]);
       }
     } else if (kind === 'signal') {
       for (const s of Object.values(state.signals || {})) {
@@ -83,25 +113,108 @@
         rows.push([s.label || s.symbol || s.id, [
           s.id, dev ? dev.label : s.device, fmtAddr(s.addr),
           `${s.rate || 0} Hz`, s.resolved === false ? '未绑定' : '',
-        ].filter(Boolean).join(' · ')]);
+        ].filter(Boolean).join(' · '), nodeControls('signal', s)]);
       }
     } else if (kind === 'filter') {
       for (const f of Object.values(state.filters || {})) {
         const ops = (f.ops || []).map((o) => o.op + (o.k != null ? '(' + o.k + ')' : '')).join(' → ');
-        rows.push([f.id, [f.inputs.join(', '), ops, f.unit, 'v' + (f.version || 1)].filter(Boolean).join(' · ')]);
+        rows.push([f.id, [f.inputs.join(', '), ops, f.unit, 'v' + (f.version || 1)].filter(Boolean).join(' · '), nodeControls('filter', f)]);
       }
     } else if (kind === 'wave') {
       for (const w of Object.values(state.waves || {})) {
-        rows.push([w.id, [w.render, w.pane, w.axis, (w.inputs || []).join(', ')].filter(Boolean).join(' · ')]);
+        rows.push([w.id, [w.render, w.pane, w.axis, (w.inputs || []).join(', ')].filter(Boolean).join(' · '), nodeControls('wave', w)]);
       }
     } else if (kind === 'write') {
       for (const w of Object.values(state.writes || {})) {
-        rows.push([w.label || w.id, [w.id, w.device, fmtAddr(w.addr), (w.encode || {}).type || ''].filter(Boolean).join(' · ')]);
+        rows.push([w.label || w.id, [w.id, w.device, fmtAddr(w.addr), (w.encode || {}).type || ''].filter(Boolean).join(' · '), '']);
       }
     }
     if (!rows.length) return '<div class="pl-empty">这一级还没有节点。</div>';
-    return '<div class="pl-list">' + rows.map(([name, meta]) =>
-      `<div class="pl-item"><b>${esc(name)}</b><small>${esc(meta)}</small></div>`).join('') + '</div>';
+    return '<div class="pl-list">' + rows.map(([name, meta, ctrl]) =>
+      `<div class="pl-item"><b>${esc(name)}</b><small>${esc(meta)}</small>${ctrl || ''}</div>`).join('') + '</div>';
+  }
+
+  function findNode(id) {
+    const st = (last && last.state) || {};
+    for (const [table, kind] of [['devices', 'device'], ['signals', 'signal'],
+      ['filters', 'filter'], ['waves', 'wave'], ['writes', 'write']]) {
+      if (st[table] && st[table][id]) return { kind, node: st[table][id] };
+    }
+    return null;
+  }
+
+  function setDraft(id, kind, field, value) {
+    let d = drafts.get(id);
+    if (!d) { d = { kind, fields: {} }; drafts.set(id, d); }
+    d.fields[field] = value;
+    updateDraftBar();
+  }
+
+  function updateDraftBar() {
+    const bar = document.getElementById('plDraft');
+    const btn = document.getElementById('plSave');
+    const n = drafts.size;
+    if (bar) {
+      bar.textContent = editable
+        ? (n ? `${n} 个节点待保存` : '可编辑 · 无修改')
+        : '只读（启动加 --pipeline-log 可编辑）';
+    }
+    if (btn) {
+      btn.disabled = !editable || !n;
+      btn.textContent = n ? `保存 ${n}` : '保存';
+    }
+  }
+
+  async function saveDrafts() {
+    if (!editable || !drafts.size) return;
+    const events = [];
+    for (const [id, d] of drafts) {
+      const found = findNode(id);
+      if (!found) continue;
+      const node = found.node;
+      const body = {};
+      if (d.kind === 'filter') {
+        const ops = (node.ops || []).filter((o) => o.op !== 'scale' && o.op !== 'offset');
+        const oldScale = (node.ops || []).find((o) => o.op === 'scale');
+        const oldOffset = (node.ops || []).find((o) => o.op === 'offset');
+        const scale = d.fields.scale != null ? Number(d.fields.scale) : (oldScale ? oldScale.k : 1);
+        const offset = d.fields.offset != null ? Number(d.fields.offset) : (oldOffset ? oldOffset.b : 0);
+        if (Number.isFinite(scale) && scale !== 1) ops.push({ op: 'scale', k: scale });
+        if (Number.isFinite(offset) && offset !== 0) ops.push({ op: 'offset', b: offset });
+        body.ops = ops;
+        if (d.fields.unit != null) body.unit = String(d.fields.unit);
+      } else {
+        Object.assign(body, d.fields);
+      }
+      events.push({ op: d.kind + '.update', id, body });
+    }
+    if (!events.length) return;
+    const btn = document.getElementById('plSave');
+    if (btn) { btn.disabled = true; btn.textContent = '保存…'; }
+    try {
+      const r = await fetch('/api/pipeline/append', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ base_seq: last && last.seq, actor: 'web', events }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        const c = data.conflict || {};
+        const msg = data.code === 'conflict' || c.id
+          ? `冲突：${c.id || ''}.${c.path || ''}（服务端 ${JSON.stringify(c.server)}，你 ${JSON.stringify(c.client)}）`
+          : (data.error || ('HTTP ' + r.status));
+        const bar = document.getElementById('plDraft');
+        if (bar) bar.textContent = msg;
+        return;
+      }
+      drafts.clear();
+      render(data);
+    } catch (e) {
+      const bar = document.getElementById('plDraft');
+      if (bar) bar.textContent = '保存失败：' + (e.message || e);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   function runtimeBlock(data) {
@@ -117,6 +230,11 @@
 
   function render(data) {
     last = data;
+    editable = !!(data && data.mode === 'log');
+    const kicker = document.querySelector('.pl-kicker');
+    if (kicker) kicker.textContent = editable ? 'PIPELINE V5 · EDIT' : 'PIPELINE V5 · READ ONLY';
+    const topBtn = document.getElementById('btnPipeline');
+    if (topBtn) topBtn.title = editable ? '信号链（可编辑）' : '信号链（只读预览）';
     const root = document.getElementById('plBody');
     if (!root) return;
     const rows = stageRows(data);
@@ -150,6 +268,7 @@
     html += '<div class="pl-sec">快照</div><pre class="pl-json">' +
       esc(JSON.stringify({ seq: data && data.seq, summary: data && data.summary }, null, 2)) + '</pre>';
     root.innerHTML = html;
+    updateDraftBar();
   }
 
   function setBusy(b) {
@@ -158,6 +277,7 @@
   }
 
   async function load() {
+    drafts.clear();
     const box = document.getElementById('plBody');
     if (box && !last) box.innerHTML = '<div class="pl-empty">读取 /api/pipeline …</div>';
     setBusy(true);
@@ -255,6 +375,14 @@
       .pl-diag.warn{border-color:rgba(245,158,11,.26);background:rgba(245,158,11,.05);color:#e8c88d}
       .pl-json{margin:0 2px;padding:8px 10px;border:1px solid #1b2a44;border-radius:7px;background:rgba(0,0,0,.18);
         color:#7f93ad;font:9.5px/1.55 var(--mono,Consolas,monospace);overflow:auto;max-height:180px}
+      .pl-foot{display:flex;align-items:center;gap:8px;padding:10px 18px;border-top:1px solid #1b2a44;background:rgba(8,13,23,.5)}
+      .pl-foot span{font-size:10.5px;color:#5c7089;flex:1 1 auto;line-height:1.5}
+      .pl-foot button{background:rgba(34,211,238,.12);border:1px solid rgba(34,211,238,.45);color:#bdf0fa;border-radius:7px;padding:5px 12px;font:11.5px inherit;cursor:pointer}
+      .pl-foot button:disabled{opacity:.4;cursor:default}
+      .pl-edit{display:inline-flex;align-items:center;gap:4px;margin:4px 8px 0 0;font-size:10.5px;color:#7f93ad}
+      .pl-edit input[type=number],.pl-edit input[type=text],.pl-edit select{width:64px;background:#0a1322;border:1px solid #243753;border-radius:5px;color:#dbe7f5;font:10.5px var(--mono,Consolas,monospace);padding:2px 4px}
+      .pl-edit input[type=text]{width:52px}
+      .pl-edit input[type=checkbox]{accent-color:#22d3ee}
       @media(max-width:720px){.pl-drawer{top:52px;width:100vw}}
     `;
     document.head.appendChild(style);
@@ -271,11 +399,21 @@
         </div>
       </div>
       <div class="pl-meta" id="plMeta"></div>
-      <div class="pl-body" id="plBody"></div>`;
+      <div class="pl-body" id="plBody"></div>
+      <div class="pl-foot"><span id="plDraft">只读</span><button id="plSave" disabled>保存</button></div>`;
     document.body.appendChild(drawer);
 
     document.getElementById('plClose').addEventListener('click', closeDrawer);
     document.getElementById('plRefresh').addEventListener('click', load);
+    document.getElementById('plSave').addEventListener('click', saveDrafts);
+    document.getElementById('plBody').addEventListener('change', (e) => {
+      const el = e.target.closest('[data-node]');
+      if (!el) return;
+      const id = el.dataset.node, kind = el.dataset.kind, field = el.dataset.field;
+      let value = el.type === 'checkbox' ? el.checked : el.value;
+      if (field === 'rate' || field === 'scale' || field === 'offset') value = Number(value);
+      setDraft(id, kind, field, value);
+    });
     drawer.addEventListener('click', (e) => {
       const row = e.target.closest('.pl-row');
       if (!row) return;
