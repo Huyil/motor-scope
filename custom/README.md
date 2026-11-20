@@ -34,7 +34,25 @@ custom/ch906a-tool/
   start_ch906a_scope.cmd
 ```
 
-启动（Windows）：
+启动有两种方式：
+
+**方式一（已集成，推荐）**：`profiles/CH906A/profile.json` 里配置了 `launch`，
+MotorScope 连接 CH906A 源时**自动拉起**桥进程（没人启动时），断开/退出时自动停止：
+
+```json
+"launch": {
+  "cmd": ["{python}", "-m", "ch906a", "scope", "--port", "COM21",
+          "--tcl-port", "{port}", "--rate", "20"],
+  "cwd": "custom/ch906a-tool",
+  "timeout": 20
+}
+```
+
+- `{python}` = 服务端自己的 Python，`{port}` = 源连接的 TCL 端口；
+- 端口已有人监听（你自己开的窗口）时**直接接入、不接管**该进程；
+- 只有服务自己拉起的子进程才会在断开/退出时被停止。
+
+**方式二（手动）**：
 
 ```bat
 cd custom\ch906a-tool

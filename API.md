@@ -532,6 +532,26 @@ pane（各自 y 轴 + 主/次横向标尺）、纵向主/次网格、面积渐�
 - `/api/status` 保留旧单源字段，同时新增 `sources/primary/fusion_rate`；
 - 新加源时它的第一帧盖当前全局时间戳，已有源历史不移动。
 
+### 5.5.1 自定义源自动启动（launch）
+
+`attach` 源可带 `launch` 配置（放在源上或机型 `profile.json` 的 `launch` 字段，
+源优先）。连接时若 TCL 端口没人监听，服务端自动拉起子进程并等就绪；断开/服务
+退出时停止**自己拉起的**进程（外部已运行的不接管）。
+
+```bash
+# 新增时带上
+curl -s -X POST http://127.0.0.1:8765/api/sources -H 'Content-Type: application/json' \
+  -d '{"label":"CH906A","kind":"attach","rate":20,"profile":"CH906A",
+       "connection":{"host":"127.0.0.1","port":6767}}'
+# CH906A 的启动命令在 profiles/CH906A/profile.json 的 launch 里，也可以改到源上：
+curl -s -X POST http://127.0.0.1:8765/api/sources/ch906a-real -H 'Content-Type: application/json' \
+  -d '{"launch":{"cmd":["{python}","-m","ch906a","scope","--port","COM21","--tcl-port","{port}"],
+       "cwd":"custom/ch906a-tool","timeout":20}}'
+```
+
+`cmd` 支持 `{python}` / `{host}` / `{port}` 占位；`status.sources[]` 会返回
+`launch`（是否配置）与 `launch_owned`（进程是否由本服务持有）。
+
 ### 5.6 波形分组（新建 / 命名 / 加入已选择波形 / 颜色）
 
 分组数据保存在当前机型 `profiles/<ID>/config.json` 的 `config.wave.groups`，每个波形行用

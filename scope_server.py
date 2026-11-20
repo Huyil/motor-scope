@@ -1492,9 +1492,23 @@ class SourceInstance:
         self.next_due = 0.0
         self.last_values: Dict[str, Any] = {}
         self.worker: Optional["SourceWorker"] = None
+        # 自定义源自动启动配置 {cmd, cwd, timeout}（来自 profile.launch 或源自身）
+        self.launch: Dict[str, Any] = {}
+        self.launch_proc: Optional[subprocess.Popen] = None
+        self.launch_log: str = ""
         self._rate_t0 = time.monotonic()
         self._rate_n = 0
         self.lock = threading.RLock()
+
+    def _launch_cfg(self) -> Dict[str, Any]:
+        """自动启动配置：机型 profile.launch 与源自身 launch 合并，源优先。"""
+        cfg: Dict[str, Any] = {}
+        prof_launch = (self.profile or {}).get("launch")
+        if isinstance(prof_launch, dict):
+            cfg.update(prof_launch)
+        if isinstance(self.launch, dict) and self.launch:
+            cfg.update(self.launch)
+        return cfg
 
     def to_workspace(self) -> Dict[str, Any]:
         sigs = []
@@ -1509,6 +1523,7 @@ class SourceInstance:
             "profile": self.profile_id, "rate": self.rate,
             "color": self.color, "connection": dict(self.connection),
             "enabled": bool(self.enabled),
+            "launch": dict(self.launch or {}),
             "started_at_ms": self.started_at_ms, "signals": sigs,
         }
 
@@ -1522,6 +1537,8 @@ class SourceInstance:
             "chip": self.chip,
             "connected": bool(self.connected and self.backend is not None),
             "enabled": bool(self.enabled),
+            "launch": bool(self._launch_cfg()),
+            "launch_owned": bool(self.launch_proc and self.launch_proc.poll() is None),
             "rate": round(float(self.rate or 0), 1),
             "rate_actual": round(float(self.rate_actual or 0), 1),
             "busy_ms": round(float(self.busy_ms or 0), 2),
@@ -1862,6 +1879,7 @@ class SourceManager:
                 str(raw.get("color") or _source_color(i)),
             )
             inst.enabled = raw.get("enabled", True) is not False
+            inst.launch = raw.get("launch") if isinstance(raw.get("launch"), dict) else {}
             inst.started_at_ms = (float(raw["started_at_ms"])
                                   if raw.get("started_at_ms") is not None else None)
             self._load_profile_for(inst)
@@ -2219,6 +2237,8 @@ class SourceManager:
             str(payload.get("color") or _source_color(len(self.sources))),
         )
         self._load_profile_for(inst)
+        if isinstance(payload.get("launch"), dict):
+            inst.launch = dict(payload["launch"])
         custom = payload.get("signals")
         if isinstance(custom, list) and custom:
             inst.signals = self._signals_with_source(custom, inst)
@@ -2267,6 +2287,8 @@ class SourceManager:
             inst.connection.update(payload["connection"])
         if payload.get("color"):
             inst.color = str(payload["color"])
+        if isinstance(payload.get("launch"), dict):
+            inst.launch = dict(payload["launch"])
         if payload.get("enabled") is not None:
             inst.enabled = bool(payload.get("enabled"))
             # 关闭的源立刻停止采样；历史仍可回看，重新打开后从当前时刻续。
@@ -2393,11 +2415,100 @@ class SourceManager:
                 src.close()
             except Exception as exc:
                 self.app.add_log("关闭源 %s 失败: %s" % (inst.id, exc))
+        # 只有服务自己拉起的子进程才停；用户外部启动的（端口已开）不动
+        self._stop_launch(inst)
         # close() 期间在途 read 可能把 socket 关闭错误写进 error；断开后清掉，
         # 避免源卡片一直显示“错误: [WinError 10038]...”
         inst.error = ""
         if self.app.source is not None and self.app.source is src:
             self.app.source = None
+
+    @staticmethod
+    def _port_open(host: str, port: int, timeout: float = 0.6) -> bool:
+        try:
+            with socket.create_connection((host, int(port)), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    def _ensure_launch(self, inst: SourceInstance, host: str, port: int) -> None:
+        """attach 前按需启动自定义源服务（如 CH906A TCL 桥）。
+
+        端口已开放 = 外部已有人启动（用户自己的窗口），直接接入、不接管进程；
+        否则按 launch 配置拉起子进程并等端口就绪。断开源时由 _stop_launch 停掉。
+        """
+        cfg = inst._launch_cfg()
+        if not cfg:
+            return
+        host = str(host or "127.0.0.1")
+        port = int(port or 0)
+        if port and self._port_open(host, port):
+            self.app.add_log("自定义源服务已在 %s:%s 运行，直接接入: %s"
+                             % (host, port, inst.label))
+            return
+        raw_cmd = cfg.get("cmd")
+        if isinstance(raw_cmd, str):
+            import shlex
+            raw_cmd = shlex.split(raw_cmd)
+        if not isinstance(raw_cmd, list) or not raw_cmd:
+            raise RuntimeError("launch.cmd 配置无效: %r" % (cfg.get("cmd"),))
+        exe = sys.executable or "python"
+        cmd = [str(x)
+               .replace("{python}", exe)
+               .replace("{host}", host)
+               .replace("{port}", str(port))
+               for x in raw_cmd]
+        cwd = str(cfg.get("cwd") or "")
+        cwd = os.path.abspath(os.path.join(HERE, cwd)) if cwd else HERE
+        log_path = os.path.join(HERE, "runtime",
+                                "launch-%s-%s.log" % (inst.id, time.strftime("%Y%m%d-%H%M%S")))
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        timeout = max(3.0, float(cfg.get("timeout") or 20.0))
+        self.app.add_log("启动自定义源服务: %s（cwd=%s, 最长等 %.0fs）"
+                         % (" ".join(cmd), cwd, timeout))
+        try:
+            logf = open(log_path, "wb")
+            proc = subprocess.Popen(cmd, cwd=cwd, stdout=logf,
+                                    stderr=subprocess.STDOUT)
+        except Exception as exc:
+            raise RuntimeError("启动自定义源服务失败: %s" % exc)
+        inst.launch_proc = proc
+        inst.launch_log = log_path
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                tail = ""
+                try:
+                    tail = open(log_path, "r", errors="replace").read()[-600:]
+                except OSError:
+                    pass
+                inst.launch_proc = None
+                raise RuntimeError("自定义源服务提前退出（rc=%s）：%s"
+                                   % (proc.returncode, tail))
+            if port and self._port_open(host, port):
+                self.app.add_log("自定义源服务已就绪: %s:%s（pid=%s）"
+                                 % (host, port, proc.pid))
+                return
+            time.sleep(0.3)
+        self._stop_launch(inst)
+        raise RuntimeError("自定义源服务 %.0fs 内未在 %s:%s 就绪，已停止"
+                           % (timeout, host, port))
+
+    def _stop_launch(self, inst: SourceInstance) -> None:
+        proc = getattr(inst, "launch_proc", None)
+        if proc is None:
+            return
+        inst.launch_proc = None
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(3)
+                except Exception:
+                    proc.kill()
+            self.app.add_log("已停止自定义源服务: %s（pid=%s）" % (inst.label, proc.pid))
+        except Exception as exc:
+            self.app.add_log("停止自定义源服务失败: %s" % exc)
 
     def connect_source(self, source_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         inst = self.sources.get(str(source_id or ""))
@@ -2446,6 +2557,8 @@ class SourceManager:
                 conn.update(payload)
                 host = str(conn.get("host") or "127.0.0.1")
                 port = int(conn.get("port") or 6666)
+                # 自定义源（如 CH906A TCL 桥）：没人启动时由本服务拉起
+                self._ensure_launch(inst, host, port)
                 client = ocd.TclClient(host, port, timeout=4.0)
                 try:
                     client.connect()
@@ -2740,12 +2853,27 @@ class SourceManager:
                 "cmd": cmd}
 
     def _build_ok(self, rc: int, log: str) -> bool:
+        """Keil 编译成功判定。
+
+        刚编译过会打印 ``Program Size: ...``；工程已是最新时 Keil 只打印
+        ``".\\Objects\\x.axf" - 0 Error(s), 0 Warning(s).`` + ``Build Time Elapsed``，
+        没有 Program Size。两种情况都算成功。
+        """
         text = log or ""
         if rc not in (0, 1):
             return False
-        if re.search(r"Target not created|ERROR L|\bError\b|Build target .* failed", text, re.I):
+        if re.search(r"Target not created|ERROR L|Build target .* failed", text, re.I):
             return False
-        return bool(re.search(r"Program Size", text))
+        if re.search(r"\bError:\s", text):
+            return False
+        m = re.search(r"(\d+)\s+Error\(s\)", text)
+        if m and int(m.group(1)) > 0:
+            return False
+        if m and int(m.group(1)) == 0:
+            return True
+        if re.search(r"Program Size", text):
+            return True
+        return bool(re.search(r"Build Time Elapsed", text))
 
     def _remap_signals(self, inst: SourceInstance, ids: List[str]) -> List[str]:
         """AXF 更新后按原 id 把采样通道映射到新符号表。"""
@@ -5542,6 +5670,14 @@ class App:
         self.sampler.stop()
         try:
             self.disconnect()
+        except Exception:
+            pass
+        # 服务退出时，把它自己拉起的自定义源服务（CH906A 桥等）一并停掉
+        try:
+            mgr = getattr(self, "manager", None)
+            if mgr is not None:
+                for inst in list(getattr(mgr, "sources", {}).values()):
+                    mgr._stop_launch(inst)
         except Exception:
             pass
         if self.record_cache is not None:
