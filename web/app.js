@@ -4988,7 +4988,7 @@
     if (!box) return;
     const cards = machineCardsData();
     const key = JSON.stringify({
-      active: S.profiles.active,
+      active: [S.profiles.active, S.activeSource],
       cards: cards.map(({ prof, src }) => [
         prof ? prof.id : '', prof ? prof.name : '', prof ? prof.mcu : '',
         prof ? prof.variables : 0, prof ? prof.peripherals : 0,
@@ -5002,7 +5002,10 @@
     for (const { prof, src } of cards) {
       const el = document.createElement('div');
       const pid = prof ? String(prof.id) : '';
-      const active = pid && pid === String(S.profiles.active || '');
+      // 高亮 = 当前操作的源；没有绑定源的机型卡才退回按机型判断
+      const active = src
+        ? src.id === S.activeSource
+        : !!(pid && pid === String(S.profiles.active || ''));
       const connected = !!(src && src.connected);
       const off = !!(src && src.enabled === false);
       const err = src && src.error ? String(src.error) : '';
@@ -5010,6 +5013,9 @@
         + (connected && !off ? '' : ' off');
       el.dataset.profile = pid;
       el.dataset.source = src ? src.id : '';
+      el.title = src
+        ? '点卡片 = 切到该源（不改动已选择信号）；连接/烧录/编辑用卡片上的按钮'
+        : '点卡片 = 打开机型配置（该机型还没有绑定信号源）';
       el.style.setProperty('--src', (src && src.color) || '#3c4f69');
       const state = off ? '已关闭' : (err ? '连接错误' : (connected ? '已连接' : '待连接'));
       const stateCls = off ? '' : (err ? 'err' : (connected ? 'ok' : ''));
@@ -9655,9 +9661,10 @@
         else togglePanel('project');
         return;
       }
-      // 点卡片本体：切机型（有 profile 时），否则切源
-      if (pid) { switchMachine(pid); return; }
-      if (sid) selectSource(sid);
+      // 点卡片本体 = 切“当前源”（符号表/写入跟着走，已选择信号保持不变）。
+      // 要整套换机型的通道配置，用「机型配置」面板里的机型列表（那是显式切换）。
+      if (sid) { selectSource(sid); return; }
+      if (pid) { togglePanel('project'); return; }
     });
     D.sourceChips?.addEventListener('click', (e) => {
       const chip = e.target.closest('.source-chip');
