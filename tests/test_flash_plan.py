@@ -79,6 +79,13 @@ class FlashPlanTest(unittest.TestCase):
         self.assertNotIn("-f", b["cmd"])
         self.assertIn(self.project, b["cmd"])
         self.assertTrue(self.mgr._build_ok(0, "Program Size: Code=1234 RO-data=56"))
+        # 工程已最新：没有 Program Size，只有 0 Error(s) + Build Time Elapsed
+        up_to_date = ('*** Using Compiler \'V5.06 update 7 (build 960)\', folder: \'C:\\Keil_v5\\ARM\\AC5\\Bin\'\n'
+                      "Build target 'N32G003'\n"
+                      '".\\Objects\\LA24020.axf" - 0 Error(s), 0 Warning(s).\n'
+                      'Build Time Elapsed:  00:00:00')
+        self.assertTrue(self.mgr._build_ok(0, up_to_date))
+        self.assertFalse(self.mgr._build_ok(0, '".\\Objects\\LA24020.axf" - 1 Error(s), 0 Warning(s).'))
         self.assertFalse(self.mgr._build_ok(0, "Target not created"))
         self.assertFalse(self.mgr._build_ok(0, "ERROR L6218E: Undefined symbol"))
         self.assertFalse(self.mgr._build_ok(2, "Program Size: Code=1"))
