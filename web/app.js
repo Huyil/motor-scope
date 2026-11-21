@@ -5286,9 +5286,29 @@
   function syncSourceConnectionUI() {
     const src = sourceInfo(S.activeSource);
     const conn = (src && src.connection) || {};
+    // 按当前源的连接类型切换 OpenOCD / 附加 TCL / 仿真，并把 host/port 回填
+    const kind = (src && src.kind) || '';
+    let mode = kind === 'attach' ? 'attach' : kind === 'sim' ? 'sim'
+      : (kind ? 'openocd' : (D.srcSegMode || 'openocd'));
+    const seg = document.querySelector('#srcSeg');
+    if (seg) {
+      seg.querySelectorAll('button').forEach((b) => {
+        b.classList.toggle('active', b.dataset.mode === mode);
+      });
+    }
+    document.querySelector('#fieldOpenocd')?.classList.toggle('hidden', mode !== 'openocd');
+    document.querySelector('#fieldAttach')?.classList.toggle('hidden', mode !== 'attach');
+    D.srcSegMode = mode;
+    if (mode === 'attach' && src) {
+      const h = document.querySelector('#inpAttachHost');
+      const pt = document.querySelector('#inpAttachPort');
+      if (h && conn.host) h.value = String(conn.host);
+      if (pt && conn.port) pt.value = String(conn.port);
+    }
     if (D.inpOcd) D.inpOcd.value = String(conn.openocd || '');
     loadOcdConfigList(conn.openocd || '', (src && src.arch) || S.arch,
       D.inpIface, D.inpTarget, conn.iface || '', conn.target || '');
+    updateSourceHint();
   }
 
   function refreshAddOcdConfigs() {
@@ -10987,7 +11007,11 @@
         if (el.dataset.srcId) {
           const csrc = sourceInfo(el.dataset.srcId);
           if (!csrc) return;
-          selectSource(csrc.id);
+          selectSource(csrc.id).then(() => {
+            syncSourceConnectionUI();
+            renderUsbDevices({ ok: true, available: true,
+              supported: S.usb.devices, method: '同步' });
+          });
           toast('已切换到自定义调试器 ' + (csrc.label || csrc.id) +
             '，点“连接”接入（服务未运行会自动启动）', 'ok');
           return;
