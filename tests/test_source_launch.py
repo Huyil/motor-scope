@@ -98,6 +98,55 @@ class LaunchTest(unittest.TestCase):
         self.assertIsNone(inst.launch_proc)
         self.assertFalse(self.mgr._port_open("127.0.0.1", other))
 
+    def test_boot_owned_survives_disconnect_stop(self):
+        port = free_port()
+        inst = self.make_inst(port)
+        self.mgr._ensure_launch(inst, "127.0.0.1", port, own="boot")
+        proc = inst.launch_proc
+        self.assertIsNotNone(proc)
+        # 断开源（非 force）：boot 级进程保留（面板继续可用）
+        self.mgr._stop_launch(inst)
+        self.assertIsNotNone(inst.launch_proc)
+        self.assertIsNone(proc.poll())
+        # 服务退出（force）：停掉
+        self.mgr._stop_launch(inst, force=True)
+        self.assertIsNone(inst.launch_proc)
+        self.assertIsNotNone(proc.poll())
+
+    def test_connect_owned_stops_on_disconnect(self):
+        port = free_port()
+        inst = self.make_inst(port)
+        self.mgr._ensure_launch(inst, "127.0.0.1", port, own="connect")
+        proc = inst.launch_proc
+        self.mgr._stop_launch(inst)
+        self.assertIsNone(inst.launch_proc)
+        self.assertIsNotNone(proc.poll())
+
+    def test_panel_url_and_running(self):
+        port = free_port()
+        web = free_port()
+        inst = self.make_inst(port)
+        inst.launch["web_port"] = web
+        self.assertEqual(inst._panel_url(), "http://127.0.0.1:%d/" % web)
+        self.assertFalse(inst._panel_running())
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", web))
+        srv.listen(1)
+        try:
+            self.assertTrue(inst._panel_running())
+            st = inst.status()
+            self.assertEqual(st["panel_url"], "http://127.0.0.1:%d/" % web)
+            self.assertTrue(st["panel_running"])
+        finally:
+            srv.close()
+
+    def test_no_launch_no_panel(self):
+        inst = scope_server.SourceInstance("t3", "T3", "openocd", "", 100.0, {})
+        self.assertEqual(inst._panel_url(), "")
+        self.assertFalse(inst._panel_running())
+        self.assertEqual(inst.status()["panel_url"], "")
+
     def test_status_flags(self):
         inst = self.make_inst(free_port())
         st = inst.status()

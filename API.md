@@ -550,7 +550,13 @@ curl -s -X POST http://127.0.0.1:8765/api/sources/ch906a-real -H 'Content-Type: 
 ```
 
 `cmd` 支持 `{python}` / `{host}` / `{port}` 占位；`status.sources[]` 会返回
-`launch`（是否配置）与 `launch_owned`（进程是否由本服务持有）。
+`launch`（是否配置）、`launch_owned`（进程是否由本服务持有）、
+`panel_url` / `panel_running`（配置了 `web_port` 时的面板地址与在线状态）。
+
+**开机自启**：MotorScope 启动时会自动拉起所有带 `launch` 的 attach 源服务
+（`own="boot"`）。这类进程在断开采样源时**不会停止**——面板保持可用——
+只有 MotorScope 退出才一并停止。CH906A 的实际配置见
+`profiles/CH906A/profile.json`（`cwd` 指向工具目录，含 `web_port: 6768`）。
 
 ### 5.6 波形分组（新建 / 命名 / 加入已选择波形 / 颜色）
 

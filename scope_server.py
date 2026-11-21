@@ -238,6 +238,15 @@ def _is_adapter_retryable(exc: BaseException) -> bool:
     return any(k in text for k in keys)
 
 
+def tcp_port_open(host: str, port: int, timeout: float = 0.6) -> bool:
+    """探测 host:port 是否可连（用于自定义源服务/面板是否已运行）。"""
+    try:
+        with socket.create_connection((str(host or "127.0.0.1"), int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def resolve_source_path(raw: str) -> str:
     """把 API 传入的 AXF/SVD 路径规范成宿主可读绝对路径（支持 Windows/WSL 映射）。"""
     p = profiles.host_path(str(raw or "").strip())
@@ -1496,6 +1505,8 @@ class SourceInstance:
         self.launch: Dict[str, Any] = {}
         self.launch_proc: Optional[subprocess.Popen] = None
         self.launch_log: str = ""
+        # 进程所有权：boot=服务启动时自动拉起（断开源不停）；connect=连源时拉起（断开即停）
+        self.launch_own: str = ""
         self._rate_t0 = time.monotonic()
         self._rate_n = 0
         self.lock = threading.RLock()
@@ -1509,6 +1520,25 @@ class SourceInstance:
         if isinstance(self.launch, dict) and self.launch:
             cfg.update(self.launch)
         return cfg
+
+    def _panel_url(self) -> str:
+        wp = self._launch_cfg().get("web_port")
+        if not wp:
+            return ""
+        host = str((self.connection or {}).get("host") or "127.0.0.1")
+        if host in ("0.0.0.0", "::", ""):
+            host = "127.0.0.1"
+        return "http://%s:%s/" % (host, int(wp))
+
+    def _panel_running(self) -> bool:
+        url = self._panel_url()
+        if not url:
+            return False
+        wp = int(self._launch_cfg().get("web_port"))
+        host = str((self.connection or {}).get("host") or "127.0.0.1")
+        if host in ("0.0.0.0", "::", ""):
+            host = "127.0.0.1"
+        return tcp_port_open(host, wp, timeout=0.4)
 
     def to_workspace(self) -> Dict[str, Any]:
         sigs = []
@@ -1539,6 +1569,8 @@ class SourceInstance:
             "enabled": bool(self.enabled),
             "launch": bool(self._launch_cfg()),
             "launch_owned": bool(self.launch_proc and self.launch_proc.poll() is None),
+            "panel_url": self._panel_url(),
+            "panel_running": self._panel_running(),
             "rate": round(float(self.rate or 0), 1),
             "rate_actual": round(float(self.rate_actual or 0), 1),
             "busy_ms": round(float(self.busy_ms or 0), 2),
@@ -2425,13 +2457,10 @@ class SourceManager:
 
     @staticmethod
     def _port_open(host: str, port: int, timeout: float = 0.6) -> bool:
-        try:
-            with socket.create_connection((host, int(port)), timeout=timeout):
-                return True
-        except OSError:
-            return False
+        return tcp_port_open(host, port, timeout)
 
-    def _ensure_launch(self, inst: SourceInstance, host: str, port: int) -> None:
+    def _ensure_launch(self, inst: SourceInstance, host: str, port: int,
+                       own: str = "connect") -> None:
         """attach 前按需启动自定义源服务（如 CH906A TCL 桥）。
 
         端口已开放 = 外部已有人启动（用户自己的窗口），直接接入、不接管进程；
@@ -2474,6 +2503,7 @@ class SourceManager:
             raise RuntimeError("启动自定义源服务失败: %s" % exc)
         inst.launch_proc = proc
         inst.launch_log = log_path
+        inst.launch_own = str(own or "connect")
         deadline = time.time() + timeout
         while time.time() < deadline:
             if proc.poll() is not None:
@@ -2494,11 +2524,15 @@ class SourceManager:
         raise RuntimeError("自定义源服务 %.0fs 内未在 %s:%s 就绪，已停止"
                            % (timeout, host, port))
 
-    def _stop_launch(self, inst: SourceInstance) -> None:
+    def _stop_launch(self, inst: SourceInstance, force: bool = False) -> None:
         proc = getattr(inst, "launch_proc", None)
         if proc is None:
             return
+        # boot 级（服务启动时自动拉起的面板/桥）在断开源时保留，只有服务退出才停
+        if not force and str(getattr(inst, "launch_own", "")) != "connect":
+            return
         inst.launch_proc = None
+        inst.launch_own = ""
         try:
             if proc.poll() is None:
                 proc.terminate()
@@ -6790,6 +6824,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except Exception:
             pass
     atexit.register(_atexit)
+
+    # 自定义源服务开机自启（如 CH906A 桥+面板）：脚本没启动时由本服务拉起。
+    # own="boot"：断开采样源不停进程，只有本服务退出才停。
+    def _autostart_launches() -> None:
+        time.sleep(1.2)
+        for inst in list(getattr(app.manager, "sources", {}).values()):
+            if getattr(inst, "kind", "") != "attach":
+                continue
+            if not inst._launch_cfg():
+                continue
+            try:
+                host = str((inst.connection or {}).get("host") or "127.0.0.1")
+                port = int((inst.connection or {}).get("port") or 0)
+                app.manager._ensure_launch(inst, host, port, own="boot")
+            except Exception as exc:
+                app.add_log("自动启动 %s 服务失败: %s" % (inst.label, exc))
+    threading.Thread(target=_autostart_launches, name="motor-scope-autostart",
+                     daemon=True).start()
+
     app.sampler.start()
 
     if lan_server is not None:

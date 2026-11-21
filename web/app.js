@@ -2695,9 +2695,22 @@
       if (e.key === 'Escape' && overlay.classList.contains('open')) close();
     });
     S.ch906aOpen = open;
+    S.ch906aOpenUrl = (url) => {
+      const bar = overlay.querySelector('#ch906a-bar span');
+      const link = overlay.querySelector('#ch906a-bar a');
+      const frame2 = overlay.querySelector('#ch906a-frame');
+      const openUrl = () => {
+        frame2.src = url + (url.includes('?') ? '&' : '?') + 't=' + Date.now();
+        overlay.classList.add('open');
+      };
+      if (bar) bar.textContent = '调试器面板 · ' + url.replace(/^https?:\/\//, '');
+      if (link) link.href = url;
+      openUrl();
+    };
   }
 
-  function openCh906aPanel() {
+  function openCh906aPanel(url) {
+    if (url && typeof S.ch906aOpenUrl === 'function') { S.ch906aOpenUrl(url); return; }
     if (typeof S.ch906aOpen === 'function') S.ch906aOpen();
     else toast('CH906A 写入面板未就绪', 'err');
   }
@@ -4993,7 +5006,8 @@
         prof ? prof.id : '', prof ? prof.name : '', prof ? prof.mcu : '',
         prof ? prof.variables : 0, prof ? prof.peripherals : 0,
         src ? [src.id, src.label, src.kind, src.connected, src.error,
-          src.color, src.rate_actual, src.rate, src.enabled] : null,
+          src.color, src.rate_actual, src.rate, src.enabled,
+          src.panel_url || '', src.panel_running ? 1 : 0] : null,
       ]),
     });
     if (key === S.machineCardKey) return;
@@ -5036,7 +5050,11 @@
         '<div class="mc-foot">' +
         (src ? '<button class="mc-btn" data-mc-act="connect">' + (connected ? '断开' : '连接') + '</button>' : '') +
         (src ? '<button class="mc-btn" data-mc-act="toggle">' + (off ? '启用' : '关闭') + '</button>' : '') +
-        (src && isCh906a(src) ? '<button class="mc-btn write" data-mc-act="write">写入</button>' : '') +
+        (src && src.panel_url
+          ? '<button class="mc-btn write' + (src.panel_running ? '' : ' off')
+            + '" data-mc-act="panel" title="' + esc(src.panel_url)
+            + (src.panel_running ? '（在线）' : '（服务未运行，连接该源时自动启动）') + '">面板</button>'
+          : (src && isCh906a(src) ? '<button class="mc-btn write" data-mc-act="write">写入</button>' : '')) +
         (src && src.kind === 'openocd' && prof && prof.flash && prof.flash.tool
           ? '<button class="mc-btn flash" data-mc-act="flash">烧录</button>' : '') +
         '<button class="mc-btn" data-mc-act="edit">编辑</button>' +
@@ -9654,6 +9672,12 @@
       }
       if (act === 'toggle' && sid) { toggleSourceEnabled(sid); return; }
       if (act === 'write') { openCh906aPanel(); return; }
+      if (act === 'panel') {
+        const psrc = sourceInfo(sid);
+        if (psrc && psrc.panel_url) openCh906aPanel(psrc.panel_url);
+        else toast('该源没有配置面板', 'err');
+        return;
+      }
       if (act === 'flash' && sid) { flashMachine(sid); return; }
       if (act === 'remove' && sid) { removeOneSource(sid); return; }
       if (act === 'edit') {
