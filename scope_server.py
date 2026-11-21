@@ -2310,6 +2310,7 @@ class SourceManager:
             self.primary_id = sid
         self._save_workspace()
         self.app.sync_pipeline_from_runtime()
+        self._broadcast_sources()
         self.app.add_log("新增输入源: %s（%s）" % (inst.label, sid))
         return {"ok": True, "source": inst.status(),
                 "sources": [s.status() for s in self.sources.values()],
@@ -2338,8 +2339,20 @@ class SourceManager:
             self._apply_signals(self._flat_signals(), self._fusion_rate(), persist=False)
         self._save_workspace()
         self.app.sync_pipeline_from_runtime()
+        self._broadcast_sources()
         return {"ok": True, "source": inst.status(),
                 "sources": [s.status() for s in self.sources.values()]}
+
+    def _broadcast_sources(self) -> None:
+        """源列表/状态变化推给所有页面（SSE type=sources），别的标签页立即同步。"""
+        try:
+            self.app.hub.publish({
+                "type": "sources",
+                "primary": self.primary_id,
+                "sources": [s.status() for s in self.sources.values()],
+            })
+        except Exception:
+            pass
 
     def remove_source(self, source_id: str) -> Dict[str, Any]:
         sid = str(source_id or "")
@@ -2353,6 +2366,7 @@ class SourceManager:
         self._apply_signals(self._flat_signals(), self._fusion_rate(), persist=True)
         self._sync_app_primary()
         self.app.sync_pipeline_from_runtime()
+        self._broadcast_sources()
         self.app.add_log("移除输入源: %s（%s）" % (inst.label, sid))
         return {"ok": True, "sources": [s.status() for s in self.sources.values()]}
 
@@ -2643,6 +2657,7 @@ class SourceManager:
         if not self.app.sampler.recorder.active:
             self.app._begin_recording()
         self._start_worker(inst)
+        self._broadcast_sources()
         self.app.add_log("已连接输入源: %s（%s %s）" % (
             inst.label, inst.id, "仿真" if mode == "sim" else mode))
         self._save_workspace()
@@ -2792,6 +2807,8 @@ class SourceManager:
         if not quiet:
             self.app.add_log("已断开输入源: %s（%s）" % (inst.label, inst.id))
         self._save_workspace()
+        if not quiet:
+            self._broadcast_sources()
         return {"ok": True, "source": inst.status(),
                 "sources": [s.status() for s in self.sources.values()]}
 

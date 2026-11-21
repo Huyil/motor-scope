@@ -141,6 +141,24 @@ class LaunchTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_broadcast_sources(self):
+        published = []
+
+        class Hub:
+            def publish(self, msg):
+                published.append(msg)
+
+        mgr = scope_server.SourceManager.__new__(scope_server.SourceManager)
+        mgr.app = SimpleNamespace(add_log=lambda m: None, hub=Hub())
+        mgr.primary_id = "p1"
+        mgr.sources = {"p1": SimpleNamespace(status=lambda: {"id": "p1"})}
+        mgr._broadcast_sources()
+        self.assertEqual(len(published), 1)
+        msg = published[0]
+        self.assertEqual(msg["type"], "sources")
+        self.assertEqual(msg["primary"], "p1")
+        self.assertEqual([x["id"] for x in msg["sources"]], ["p1"])
+
     def test_tcl_endpoint(self):
         # openocd / attach 后端带 client：连上后暴露 TCL 端点
         port = free_port()

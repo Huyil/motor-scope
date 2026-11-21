@@ -4386,6 +4386,19 @@
         setServerSignals(msg.config?.signals || []);
         applySourceRates(msg.config?.sources);
         adoptSharedConfig(msg.config?.signals || [], msg.config?.rate);
+      } else if (msg.type === 'sources') {
+        // 任何页面/API 增删源、连接/断开、启停：全端同步，不再出现“删了还在”
+        if (Array.isArray(msg.sources)) {
+          S.sources = msg.sources;
+          S.primarySource = String(msg.primary || S.primarySource || '');
+          if (!S.activeSource || !sourceInfo(S.activeSource)) {
+            S.activeSource = S.primarySource || (S.sources[0] && S.sources[0].id) || '';
+          }
+          S.machineCardKey = '';
+          renderSourceHeros();
+          renderSourceChips();
+          updateEmptyHint();
+        }
       } else if (msg.type === 'presence') {
         updatePresence(msg.presence);
       } else if (msg.type === 'status') {
@@ -5061,7 +5074,7 @@
         (src && src.kind === 'openocd' && prof && prof.flash && prof.flash.tool
           ? '<button class="mc-btn flash" data-mc-act="flash">烧录</button>' : '') +
         '<button class="mc-btn" data-mc-act="edit">编辑</button>' +
-        (src && (S.sources || []).length > 1 ? '<button class="mc-btn danger" data-mc-act="remove">×</button>' : '') +
+        (src ? '<button class="mc-btn danger" data-mc-act="remove" title="移除该输入源（机型卡保留，可再绑新源）">×</button>' : '') +
         '</div>' +
         (err ? '<div class="mc-err" title="' + esc(err) + '">' + esc(err) + '</div>' : '');
       box.appendChild(el);
