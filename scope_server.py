@@ -2285,6 +2285,20 @@ class SourceManager:
         kind = str(payload.get("kind") or "openocd").lower()
         if kind not in SOURCE_KINDS:
             raise RuntimeError("不支持的信源类型: %s" % kind)
+        # 一颗调试器只归一个源：建源时就拒绝配置层面的重复占用
+        kind_cls = sources.kind_cls(kind)
+        if kind_cls.needs_probe:
+            raw_conn = payload.get("connection") if isinstance(payload.get("connection"), dict) else {}
+            serial = str(raw_conn.get("serial") or payload.get("serial") or "").strip()
+            if serial:
+                for other in self.sources.values():
+                    if not sources.kind_cls(other.kind).needs_probe:
+                        continue
+                    used = str((other.connection or {}).get("serial") or "").strip()
+                    if used and used.lower() == serial.lower():
+                        raise RuntimeError(
+                            "调试器 %s 已绑定输入源「%s」；一颗调试器只能连接一个设备"
+                            % (serial, other.label))
         base = _source_slug(payload.get("id") or label or kind, kind)
         sid = base
         n = 2
