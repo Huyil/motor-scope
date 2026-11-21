@@ -10951,8 +10951,12 @@
         ' 个调试器' + (customs.length ? ' + ' + customs.length + ' 个自定义' : '') +
         '。点击选中（靠序列号区分同款设备），再点“连接”切换。';
     }
-    // 「自动」项 + 每个物理设备一项
-    const autoSel = !S.usb.serial;
+    // 「自动」项 + 每个物理设备一项。
+    // 当前源是 attach（自定义调试器）时，USB 序列号选择不生效：不再标“当前”，
+    // 避免和自定义条目的“当前”同时出现。
+    const actSrc = (S.sources || []).find((x) => x && x.id === S.activeSource);
+    const usbRelevant = !(actSrc && actSrc.kind === 'attach');
+    const autoSel = usbRelevant && !S.usb.serial;
     let html = '<div class="usb-dev' + (autoSel ? ' active' : '') +
       '" role="button" tabindex="0" data-serial="" data-auto="1" ' +
       'title="不指定序列号，由 OpenOCD 自选第一个设备">' +
@@ -10962,7 +10966,7 @@
       '<div class="usb-dev-meta">不指定 adapter serial</div></div>';
     html += list.map((d) => {
       const name = d.name || d.product || (d.vid + ':' + d.pid);
-      const selected = d.serial && d.serial === S.usb.serial;
+      const selected = usbRelevant && d.serial && d.serial === S.usb.serial;
       const metaBits = [];
       if (d.vid && d.pid) metaBits.push(d.vid.toUpperCase() + ':' + d.pid.toUpperCase());
       if (d.serial) metaBits.push('S/N ' + d.serial);
@@ -11003,7 +11007,19 @@
     }).join('');
     box.innerHTML = html;
     box.querySelectorAll('.usb-dev').forEach((el) => {
-      const pick = () => {
+      const pick = async () => {
+        // 当前是 attach（自定义）源时，点 USB 条目 = 切回 openocd 源再选
+        const actS = (S.sources || []).find((x) => x && x.id === S.activeSource);
+        if (!el.dataset.srcId && actS && actS.kind === 'attach') {
+          // 同级选择：点 USB 调试器 = 切回 openocd 源（优先主源），再应用序列号
+          const list0 = S.sources || [];
+          const oc = list0.find((x) => x && x.id === S.primarySource && x.kind === 'openocd')
+            || list0.find((x) => x && x.kind === 'openocd');
+          if (oc) {
+            await selectSource(oc.id);
+            syncSourceConnectionUI();
+          }
+        }
         if (el.dataset.srcId) {
           const csrc = sourceInfo(el.dataset.srcId);
           if (!csrc) return;
