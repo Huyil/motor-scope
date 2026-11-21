@@ -141,6 +141,24 @@ class LaunchTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_ensure_launch_waits_web_port_when_no_tcl_port(self):
+        # 源没配 connection.port（如误建成 openocd 类）：退回等 web_port
+        web = free_port()
+        inst = scope_server.SourceInstance("t6", "T6", "attach", "", 20.0, {})
+        inst.launch = {
+            "cmd": ["{python}", "-c", LISTENER.replace("{PORT}", str(web))],
+            "web_port": web, "timeout": 6,
+        }
+        self.mgr._ensure_launch(inst, "127.0.0.1", 0)
+        self.assertIsNotNone(inst.launch_proc)
+        self.mgr._stop_launch(inst, force=True)
+
+    def test_ensure_launch_needs_some_port(self):
+        inst = scope_server.SourceInstance("t7", "T7", "attach", "", 20.0, {})
+        inst.launch = {"cmd": ["{python}", "-c", "pass"], "timeout": 3}
+        with self.assertRaises(RuntimeError):
+            self.mgr._ensure_launch(inst, "127.0.0.1", 0)
+
     def test_broadcast_sources(self):
         published = []
 

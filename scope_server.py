@@ -2496,6 +2496,10 @@ class SourceManager:
             return
         host = str(host or "127.0.0.1")
         port = int(port or 0)
+        # 就绪探测端口：优先 TCL 端口；源没配 connection.port 时退回 web_port
+        wait_port = port or int(cfg.get("web_port") or 0)
+        if not wait_port:
+            raise RuntimeError("launch 需要 connection.port 或 launch.web_port 之一")
         if port and self._port_open(host, port):
             self.app.add_log("自定义源服务已在 %s:%s 运行，直接接入: %s"
                              % (host, port, inst.label))
@@ -2540,14 +2544,14 @@ class SourceManager:
                 inst.launch_proc = None
                 raise RuntimeError("自定义源服务提前退出（rc=%s）：%s"
                                    % (proc.returncode, tail))
-            if port and self._port_open(host, port):
+            if self._port_open(host, wait_port):
                 self.app.add_log("自定义源服务已就绪: %s:%s（pid=%s）"
-                                 % (host, port, proc.pid))
+                                 % (host, wait_port, proc.pid))
                 return
             time.sleep(0.3)
-        self._stop_launch(inst)
+        self._stop_launch(inst, force=True)
         raise RuntimeError("自定义源服务 %.0fs 内未在 %s:%s 就绪，已停止"
-                           % (timeout, host, port))
+                           % (timeout, host, wait_port))
 
     def _stop_launch(self, inst: SourceInstance, force: bool = False) -> None:
         proc = getattr(inst, "launch_proc", None)
