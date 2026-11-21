@@ -10925,9 +10925,11 @@
     }
     const list = Array.isArray(data.supported) ? data.supported : [];
     S.usb.devices = list;
+    const customs = (S.sources || []).filter((x) => x && x.kind === 'attach');
     if (hint) {
       hint.textContent = '枚举方式：' + (data.method || '?') + ' · 发现 ' + list.length +
-        ' 个调试器。点击选中（靠序列号区分同款设备），再点“连接”切换。';
+        ' 个调试器' + (customs.length ? ' + ' + customs.length + ' 个自定义' : '') +
+        '。点击选中（靠序列号区分同款设备），再点“连接”切换。';
     }
     // 「自动」项 + 每个物理设备一项
     const autoSel = !S.usb.serial;
@@ -10960,9 +10962,36 @@
         '<div class="usb-dev-meta">' + esc(metaBits.join(' · ')) + '</div>' +
       '</div>';
     }).join('');
+    // 自定义调试器（attach/TCL 桥，如 CH906A）：不是 USB 探针，单独列出
+    html += customs.map((src) => {
+      const host = (src.connection && src.connection.host) || '127.0.0.1';
+      const port = (src.connection && src.connection.port) || '';
+      const activeSrc = src.id === S.activeSource;
+      const metaBits = ['TCL ' + host + ':' + port, '自定义'];
+      metaBits.push(src.service_running ? '服务在线' : '服务未运行');
+      if (src.panel_url) metaBits.push(src.panel_running ? '面板在线' : '面板未运行');
+      return '<div class="usb-dev' + (activeSrc ? ' active' : '') +
+          '" role="button" tabindex="0" data-src-id="' + esc(src.id) + '" ' +
+          'title="点击切换到该自定义调试器（attach 源），点“连接”接入；服务未运行时自动启动">' +
+        '<div class="usb-dev-top">' +
+          '<span class="usb-dev-dot' + (src.service_running ? '' : ' off') + '"></span>' +
+          '<span class="usb-dev-name">' + esc(src.label || src.id) + ' 自定义</span>' +
+          (activeSrc ? '<span class="usb-dev-tag on">当前</span>' : '') +
+        '</div>' +
+        '<div class="usb-dev-meta">' + esc(metaBits.join(' · ')) + '</div>' +
+      '</div>';
+    }).join('');
     box.innerHTML = html;
     box.querySelectorAll('.usb-dev').forEach((el) => {
       const pick = () => {
+        if (el.dataset.srcId) {
+          const csrc = sourceInfo(el.dataset.srcId);
+          if (!csrc) return;
+          selectSource(csrc.id);
+          toast('已切换到自定义调试器 ' + (csrc.label || csrc.id) +
+            '，点“连接”接入（服务未运行会自动启动）', 'ok');
+          return;
+        }
         if (el.dataset.auto) {
           setUsbDevice(null);
           toast('已切回自动选择调试器，点“连接”生效', 'ok');

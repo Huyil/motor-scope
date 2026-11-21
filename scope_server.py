@@ -1540,6 +1540,16 @@ class SourceInstance:
             host = "127.0.0.1"
         return tcp_port_open(host, wp, timeout=0.4)
 
+    def _service_running(self) -> bool:
+        """attach 源：外部 TCL 服务是否已运行（未运行时连接会自动拉起）。"""
+        if self.kind != "attach":
+            return False
+        host = str((self.connection or {}).get("host") or "127.0.0.1")
+        port = int((self.connection or {}).get("port") or 0)
+        if not port:
+            return False
+        return tcp_port_open(host, port, timeout=0.4)
+
     def _tcl_endpoint(self) -> str:
         """当前后端的 TCL 端点（openocd 自带 tcl_port；attach 即接入的外部端点）。"""
         cl = getattr(self.backend, "client", None)
@@ -1581,6 +1591,8 @@ class SourceInstance:
             "launch_owned": bool(self.launch_proc and self.launch_proc.poll() is None),
             "panel_url": self._panel_url(),
             "panel_running": self._panel_running(),
+            # attach 源的外部服务（TCL 桥）是否在线：调试器列表据此显示状态
+            "service_running": self._service_running(),
             "tcl": self._tcl_endpoint(),
             "rate": round(float(self.rate or 0), 1),
             "rate_actual": round(float(self.rate_actual or 0), 1),

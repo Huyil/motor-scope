@@ -159,6 +159,23 @@ class LaunchTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.mgr._ensure_launch(inst, "127.0.0.1", 0)
 
+    def test_service_running_attach_only(self):
+        port = free_port()
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", port))
+        srv.listen(1)
+        try:
+            inst = scope_server.SourceInstance(
+                "t8", "T8", "attach", "", 20.0, {"host": "127.0.0.1", "port": port})
+            self.assertTrue(inst._service_running())
+            # openocd 源不探测外部服务
+            inst2 = scope_server.SourceInstance(
+                "t9", "T9", "openocd", "", 100.0, {"host": "127.0.0.1", "port": port})
+            self.assertFalse(inst2._service_running())
+        finally:
+            srv.close()
+
     def test_broadcast_sources(self):
         published = []
 
