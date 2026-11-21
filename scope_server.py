@@ -2522,7 +2522,7 @@ class SourceManager:
             raw_cmd = shlex.split(raw_cmd)
         if not isinstance(raw_cmd, list) or not raw_cmd:
             raise RuntimeError("launch.cmd 配置无效: %r" % (cfg.get("cmd"),))
-        exe = sys.executable or "python"
+        exe = self._launch_python(cfg)
         cmd = [str(x)
                .replace("{python}", exe)
                .replace("{host}", host)
@@ -2564,6 +2564,37 @@ class SourceManager:
         self._stop_launch(inst, force=True)
         raise RuntimeError("自定义源服务 %.0fs 内未在 %s:%s 就绪，已停止"
                            % (timeout, host, wait_port))
+
+    @staticmethod
+    def _launch_python(cfg: Dict[str, Any]) -> str:
+        """解析 {python}：自带 runtime Python 是隔离发行版（._pth 不认 cwd /
+        PYTHONPATH），跑不了第三方模块（如 ch906a），要优先用外部安装的 Python。"""
+        import shutil as _shutil
+        cand = str(cfg.get("python") or "").strip()
+        if cand and os.path.isfile(cand):
+            return cand
+        # 服务自己不是 runtime Python 就直接用
+        exe = os.path.abspath(sys.executable or "")
+        bundled = os.path.normpath(os.path.join(HERE, "runtime"))
+        if exe and bundled not in exe:
+            return exe
+        # PATH 里的 python
+        for name in ("python", "python3", "py"):
+            which = _shutil.which(name)
+            if which:
+                if name == "py":
+                    # py 启动器：换成它指向的真实解释器
+                    try:
+                        out = subprocess.run([which, "-3", "-c", "import sys;print(sys.executable)"],
+                                             capture_output=True, text=True, timeout=10)
+                        real = (out.stdout or "").strip().strip('"')
+                        if real and os.path.isfile(real):
+                            return real
+                    except Exception:
+                        pass
+                else:
+                    return which
+        return sys.executable or "python"
 
     def _stop_launch(self, inst: SourceInstance, force: bool = False) -> None:
         proc = getattr(inst, "launch_proc", None)

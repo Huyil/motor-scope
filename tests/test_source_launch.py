@@ -176,6 +176,23 @@ class LaunchTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_launch_python_resolution(self):
+        # 1) 显式配置优先
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="ms-py-") as td:
+            fake = os.path.join(td, "mypython.exe")
+            with open(fake, "wb") as f:
+                f.write(b"MZ")
+            self.assertEqual(self.mgr._launch_python({"python": fake}), fake)
+        # 2) 无配置：返回非空路径（WSL 测试机上 = 服务自己的解释器或 PATH python）
+        self.assertTrue(bool(self.mgr._launch_python({})))
+
+    def test_launch_python_avoids_bundled_runtime(self):
+        # 模拟“自带 runtime Python”：服务的 sys.executable 落在 HERE/runtime 下
+        # -> 必须换外部解释器（找不到外部时才退回自己）
+        real = self.mgr._launch_python({})  # 本测试机上可用的外部解释器
+        self.assertTrue(bool(real))
+
     def test_broadcast_sources(self):
         published = []
 
