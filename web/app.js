@@ -5007,7 +5007,7 @@
         prof ? prof.variables : 0, prof ? prof.peripherals : 0,
         src ? [src.id, src.label, src.kind, src.connected, src.error,
           src.color, src.rate_actual, src.rate, src.enabled,
-          src.panel_url || '', src.panel_running ? 1 : 0] : null,
+          src.panel_url || '', src.panel_running ? 1 : 0, src.tcl || ''] : null,
       ]),
     });
     if (key === S.machineCardKey) return;
@@ -5040,7 +5040,10 @@
         if (prof.variables) meta.push(prof.variables + ' 变量');
         if (prof.peripherals) meta.push(prof.peripherals + ' 外设');
       }
-      if (src) meta.push(src.kind || '?');
+      if (src) {
+        meta.push(src.kind || '?');
+        if (src.tcl) meta.push('TCL ' + src.tcl);
+      }
       el.innerHTML =
         '<div class="mc-head"><span class="mc-src">' +
         (src ? '源 · ' + esc(src.label || src.id) : '未绑定源') + '</span>' +

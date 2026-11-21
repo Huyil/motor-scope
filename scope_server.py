@@ -1540,6 +1540,16 @@ class SourceInstance:
             host = "127.0.0.1"
         return tcp_port_open(host, wp, timeout=0.4)
 
+    def _tcl_endpoint(self) -> str:
+        """当前后端的 TCL 端点（openocd 自带 tcl_port；attach 即接入的外部端点）。"""
+        cl = getattr(self.backend, "client", None)
+        if cl is None or not self.connected:
+            return ""
+        try:
+            return "%s:%d" % (cl.host, int(cl.port))
+        except Exception:
+            return ""
+
     def to_workspace(self) -> Dict[str, Any]:
         sigs = []
         for s in self.signals:
@@ -1571,6 +1581,7 @@ class SourceInstance:
             "launch_owned": bool(self.launch_proc and self.launch_proc.poll() is None),
             "panel_url": self._panel_url(),
             "panel_running": self._panel_running(),
+            "tcl": self._tcl_endpoint(),
             "rate": round(float(self.rate or 0), 1),
             "rate_actual": round(float(self.rate_actual or 0), 1),
             "busy_ms": round(float(self.busy_ms or 0), 2),
@@ -6830,8 +6841,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     def _autostart_launches() -> None:
         time.sleep(1.2)
         for inst in list(getattr(app.manager, "sources", {}).values()):
-            if getattr(inst, "kind", "") != "attach":
-                continue
+            # 不限 attach：OpenOCD 也带 TCL，任何配了 launch 的源都同样处理
+            # （MotorScope 自管的 openocd 源没有 launch 配置，不受影响）
             if not inst._launch_cfg():
                 continue
             try:

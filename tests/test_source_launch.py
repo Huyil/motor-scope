@@ -141,6 +141,21 @@ class LaunchTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_tcl_endpoint(self):
+        # openocd / attach 后端带 client：连上后暴露 TCL 端点
+        port = free_port()
+        inst = scope_server.SourceInstance("t4", "T4", "openocd", "", 100.0, {})
+        self.assertEqual(inst._tcl_endpoint(), "")
+        inst.connected = True
+        inst.backend = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1", port=port))
+        self.assertEqual(inst._tcl_endpoint(), "127.0.0.1:%d" % port)
+        self.assertEqual(inst.status()["tcl"], "127.0.0.1:%d" % port)
+        # sim 无 client
+        inst2 = scope_server.SourceInstance("t5", "T5", "sim", "", 100.0, {})
+        inst2.connected = True
+        inst2.backend = SimpleNamespace()
+        self.assertEqual(inst2._tcl_endpoint(), "")
+
     def test_no_launch_no_panel(self):
         inst = scope_server.SourceInstance("t3", "T3", "openocd", "", 100.0, {})
         self.assertEqual(inst._panel_url(), "")

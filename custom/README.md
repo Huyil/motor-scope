@@ -54,6 +54,10 @@ MotorScope 连接 CH906A 源时**自动拉起**桥进程（没人启动时），
   采样源时**不会停**（面板继续可用），只有 MotorScope 退出才停；
 - `web_port`（如 6768）= 网页面板端口：机型卡上会出现「面板」按钮，
   `status.sources[].panel_url / panel_running` 返回地址和在线状态。
+- **OpenOCD 也带 TCL**：`attach` 源可以指向任意真 OpenOCD 的 `tcl_port`；
+  MotorScope 自管的 openocd 源会把它的 TCL 端点显示在机型卡和
+  `status.sources[].tcl`（用 `connection.tcl_port` 可固定端口，默认随机），
+  你的其它工具可以连同一个 OpenOCD 实例。
 
 **方式二（手动）**：
 

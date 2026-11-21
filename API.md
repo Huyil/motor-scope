@@ -551,7 +551,9 @@ curl -s -X POST http://127.0.0.1:8765/api/sources/ch906a-real -H 'Content-Type: 
 
 `cmd` 支持 `{python}` / `{host}` / `{port}` 占位；`status.sources[]` 会返回
 `launch`（是否配置）、`launch_owned`（进程是否由本服务持有）、
-`panel_url` / `panel_running`（配置了 `web_port` 时的面板地址与在线状态）。
+`panel_url` / `panel_running`（配置了 `web_port` 时的面板地址与在线状态）、
+`tcl`（连上后的 TCL 端点 `host:port`——OpenOCD 自带 tcl_port，attach 也一样；
+openocd 源可用 `connection.tcl_port` 固定端口，默认随机）。
 
 **开机自启**：MotorScope 启动时会自动拉起所有带 `launch` 的 attach 源服务
 （`own="boot"`）。这类进程在断开采样源时**不会停止**——面板保持可用——
