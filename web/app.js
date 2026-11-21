@@ -2721,6 +2721,7 @@
     cacheDom();
     bindUI();
     setupCh906aPanel();
+    loadSourceKinds();
     await loadProfiles();
     await loadSources();
     await ensureBootMachine();
@@ -5237,6 +5238,46 @@
     const kind = D.srcAddKind ? D.srcAddKind.value : 'openocd';
     if (D.srcAddAttach) D.srcAddAttach.classList.toggle('hidden', kind !== 'attach');
     if (D.srcAddOpenocd) D.srcAddOpenocd.classList.toggle('hidden', kind !== 'openocd');
+    renderGenericKindFields(kind);
+  }
+
+  // 源类型来自后端注册表（sources/* 模块），新增调试器模块前端自动出现。
+  // openocd / attach 有专用面板；其它 kind 走通用字段渲染。
+  let sourceKindDesc = [];
+
+  function renderGenericKindFields(kind) {
+    const desc = sourceKindDesc.find((k) => k.kind === kind);
+    const host = document.querySelector('#srcAddGeneric');
+    if (!host) return;
+    if (!desc || kind === 'openocd' || kind === 'attach') {
+      host.classList.add('hidden');
+      host.innerHTML = '';
+      return;
+    }
+    host.classList.remove('hidden');
+    host.innerHTML = (desc.connection?.fields || []).map((f) => {
+      const id = 'srcAddGf_' + f.name;
+      const val = f.default == null ? '' : f.default;
+      return f.type === 'number'
+        ? '<div class="field"><label>' + (f.label || f.name) +
+          '</label><input id="' + id + '" type="number" value="' + val + '"></div>'
+        : '<div class="field"><label>' + (f.label || f.name) +
+          '</label><input id="' + id + '" type="text" value="' + val + '"></div>';
+    }).join('');
+  }
+
+  async function loadSourceKinds() {
+    try {
+      const data = await fetchJSON('/api/sources/kinds');
+      const kinds = data.kinds || [];
+      if (!kinds.length || !D.srcAddKind) return;
+      sourceKindDesc = kinds;
+      const prev = D.srcAddKind.value || 'openocd';
+      D.srcAddKind.innerHTML = kinds.map((k) =>
+        '<option value="' + k.kind + '">' + (k.title || k.kind) + '</option>').join('');
+      D.srcAddKind.value = kinds.some((k) => k.kind === prev) ? prev : 'openocd';
+      syncSourceAddFields();
+    } catch (e) { /* 注册表拿不到时保留静态选项 */ }
   }
 
   function ocdBaseName(path) {
@@ -5359,6 +5400,15 @@
       host: String(D.srcAddHost?.value || '127.0.0.1').trim(),
       port: Number(D.srcAddPort?.value || 6666),
     } : {};
+    if (kind !== 'openocd' && kind !== 'attach' && kind !== 'sim') {
+      (sourceKindDesc.find((k) => k.kind === kind)?.connection?.fields || [])
+        .forEach((f) => {
+          const el = document.querySelector('#srcAddGf_' + f.name);
+          if (!el) return;
+          const v = String(el.value == null ? '' : el.value).trim();
+          if (v !== '') connection[f.name] = f.type === 'number' ? Number(v) : v;
+        });
+    }
     if (kind === 'openocd') {
       if (serial) connection.serial = serial;
       if (addOcd) connection.openocd = addOcd;

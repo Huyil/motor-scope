@@ -98,7 +98,7 @@ class MultiSourceTest(unittest.TestCase):
         def boom(*_a, **_k):
             raise RuntimeError("找不到可用的 OpenOCD")
 
-        self.app.manager._connect_openocd = boom
+        self.app.manager._openocd_session = boom
         with self.assertRaises(RuntimeError) as cm:
             self.app.manager.connect_source(inst.id, {})
         self.assertIn("找不到可用的 OpenOCD", str(cm.exception))

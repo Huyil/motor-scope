@@ -48,6 +48,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import api_docs
 import profiles
 import screenshot
+import sources
 import usb_devices
 import wave_groups
 from pipeline import api as pipeline_api
@@ -1456,7 +1457,9 @@ class Sampler(threading.Thread):
 # --------------------------------------------------------------------------
 # 多输入源：SourceInstance / AggregateSource / SourceManager
 # --------------------------------------------------------------------------
-SOURCE_KINDS = ("openocd", "attach", "sim", "stream")
+# 源形式全部在 sources/ 里注册（每个模块一个文件），这里只是引用。
+# 新增一种源 = 新建 sources/<kind>.py + register()，不需要改本文件的选择逻辑。
+SOURCE_KINDS = tuple(sources.kind_list())
 
 
 def _source_slug(text: str, fallback: str = "source") -> str:
@@ -1480,7 +1483,9 @@ class SourceInstance:
         self.kind = kind if kind in SOURCE_KINDS else "openocd"
         self.profile_id = str(profile_id or "")
         self.rate = max(0.1, min(300.0, float(rate or 100.0)))
-        self.connection = dict(connection or {})
+        # 只保留本 kind 认识的连接字段，杂键不落盘（配置按机型隔离的前提）
+        self.connection = dict(sources.kind_cls(self.kind).connection.normalize(
+            connection, {}))
         self.color = color or ""
         self.profile: Dict[str, Any] = {}
         self.catalog: Dict[str, Any] = {}
@@ -1899,6 +1904,7 @@ class SourceManager:
         label = str(meta.get("name") or pid or "默认输入源")
         inst = SourceInstance("default", label, "openocd", pid, rate,
                               color=_source_color(0))
+        inst.service = self
         inst.profile = meta
         inst.catalog = catalog
         inst.arch = "riscv" if str(meta.get("arch") or "").lower() == "riscv" else "cw32"
@@ -1934,6 +1940,7 @@ class SourceManager:
                 str(raw.get("color") or _source_color(i)),
             )
             inst.enabled = raw.get("enabled", True) is not False
+            inst.service = self
             inst.launch = raw.get("launch") if isinstance(raw.get("launch"), dict) else {}
             inst.started_at_ms = (float(raw["started_at_ms"])
                                   if raw.get("started_at_ms") is not None else None)
@@ -2291,6 +2298,7 @@ class SourceManager:
             payload.get("connection") if isinstance(payload.get("connection"), dict) else {},
             str(payload.get("color") or _source_color(len(self.sources))),
         )
+        inst.service = self
         self._load_profile_for(inst)
         if isinstance(payload.get("launch"), dict):
             inst.launch = dict(payload["launch"])
@@ -2616,72 +2624,51 @@ class SourceManager:
         except Exception as exc:
             self.app.add_log("停止自定义源服务失败: %s" % exc)
 
+    def _check_probe_exclusive(self, inst: SourceInstance, kind: Any,
+                               payload: Dict[str, Any]) -> None:
+        """一颗调试器只归一个源：别的源已连着同一个 serial 就拒绝。
+
+        两个 OpenOCD 抢同一颗 CMSIS-DAP 时第二个会报 WinError 10054/10038，
+        看起来像“调试器掉线”，所以提前给明确提示。
+        """
+        if not kind.needs_probe:
+            return
+        arch = str(payload.get("arch") or (inst.profile or {}).get("arch")
+                   or inst.arch or "").lower()
+        if arch in ("riscv", "ch32", "ch32v203", "rv32"):
+            return  # WCH RISC-V 探针允许多开（各自的 sdi 会话不互斥）
+        serial = str(inst.connection.get("serial") or "").strip()
+        if not serial:
+            return
+        for other in self.sources.values():
+            if other.id == inst.id or not other.connected:
+                continue
+            if not sources.kind_cls(other.kind).needs_probe:
+                continue
+            used = str((other.connection or {}).get("serial") or "").strip()
+            if used and used.lower() == serial.lower():
+                msg = ("调试器 %s 已被输入源「%s」占用；一颗调试器同时只能挂一个源。"
+                       "请给该源换一个 serial，或先断开「%s」。"
+                       % (serial, other.label, other.label))
+                inst.error = msg
+                self.app.last_connect_error = msg
+                raise RuntimeError(msg)
+
     def connect_source(self, source_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         inst = self.sources.get(str(source_id or ""))
         if inst is None:
             raise RuntimeError("未知输入源: %s" % source_id)
         payload = dict(payload or {})
         mode = str(payload.get("mode") or inst.kind or "openocd").lower()
-        # 记住每个源自己的 OpenOCD 配置覆盖，下次连接/重启后仍生效
-        if mode == "openocd":
-            for key in ("openocd", "iface", "target", "serial", "tcl_port"):
-                if key in payload:
-                    inst.connection[key] = payload.get(key) or ""
-        elif mode == "attach":
-            for key in ("host", "port"):
-                if key in payload:
-                    inst.connection[key] = payload.get(key)
-        # 多个源不能同时占用同一颗 CMSIS-DAP：第二个 OpenOCD 会抢失败并报
-        # WinError 10054/10038，看起来像“调试器掉线”。提前给明确提示。
-        if mode == "openocd":
-            arch = str(payload.get("arch") or (inst.profile or {}).get("arch")
-                       or inst.arch or "").lower()
-            serial = str(inst.connection.get("serial") or "").strip()
-            if serial and arch not in ("riscv", "ch32", "ch32v203", "rv32"):
-                for other in self.sources.values():
-                    if (other.id == inst.id or not other.connected
-                            or other.kind != "openocd"):
-                        continue
-                    used = str((other.connection or {}).get("serial") or "").strip()
-                    if used and used.lower() == serial.lower():
-                        msg = (
-                            "调试器 %s 已被输入源「%s」占用；同一颗探针不能同时开两个 "
-                            "OpenOCD。请给该源换一个 serial，或先断开「%s」。"
-                            % (serial, other.label, other.label))
-                        inst.error = msg
-                        self.app.last_connect_error = msg
-                        raise RuntimeError(msg)
+        kind = sources.kind_cls(mode)
+        # 连接参数按 kind 自己的声明收窄后落到源上，下次连接/重启后仍生效
+        inst.connection = kind.connection.normalize(payload, inst.connection)
+        self._check_probe_exclusive(inst, kind, payload)
         self._disconnect_instance(inst)
         inst.error = ""
         self.app.last_connect_error = ""
         try:
-            if mode == "sim":
-                src: Source = SimSource()
-                inst.chip = None
-            elif mode == "attach":
-                conn = dict(inst.connection)
-                conn.update(payload)
-                host = str(conn.get("host") or "127.0.0.1")
-                port = int(conn.get("port") or 6666)
-                # 自定义源（如 CH906A TCL 桥）：没人启动时由本服务拉起
-                self._ensure_launch(inst, host, port)
-                client = ocd.TclClient(host, port, timeout=4.0)
-                try:
-                    client.connect()
-                    client.install_reader()
-                    try:
-                        cpuid = client.read_words(0xE000ED00, 1)[0]
-                    except Exception:
-                        cpuid = None
-                except Exception:
-                    client.close()
-                    raise
-                src = AttachedSource(client, host, port)
-                src.cpuid = cpuid  # type: ignore[attr-defined]
-                inst.chip = self._probe_source_chip(inst, src)
-            else:
-                src = self._connect_openocd(inst, payload)
-                inst.chip = self._probe_source_chip(inst, src)
+            src = kind(inst, payload).open()
         except Exception as exc:
             # 连接失败也要落到“对应的调试器/源”上：/api/sources、/api/status
             # 的 sources[].error 会带回源卡片，不再只有一条全局 toast。
@@ -2720,10 +2707,10 @@ class SourceManager:
             return {"detected": "", "expected": expected, "match": None,
                     "warning": "", "error": str(exc), "evidence": {}}
 
-    def _connect_openocd(self, inst: SourceInstance, payload: Dict[str, Any]) -> Source:
+    def _openocd_session(self, inst: SourceInstance,
+                         payload: Dict[str, Any]) -> Source:
+        """起一个 openocd.exe 会话并连上它的 TCL 端点（sources/hid_debugger）。"""
         prof = dict(inst.profile or self.app.profile or {})
-        arch = str(payload.get("arch") or prof.get("arch") or inst.arch or "cw32").lower()
-        inst.arch = "riscv" if arch in ("riscv", "ch32", "ch32v203", "rv32") else "cw32"
         conn = dict(inst.connection)
         conn.update(payload)
         exe = conn.get("openocd") or self.app.openocd_override
@@ -2826,6 +2813,30 @@ class SourceManager:
                 client.command("resume")
             except Exception:
                 pass
+        return src
+
+    def _attach_session(self, inst: SourceInstance,
+                        payload: Dict[str, Any]) -> Source:
+        """连一个外部 TCL 端点（sources/attach）：端口没开就先拉起 launch。"""
+        host = str(inst.connection.get("host") or "127.0.0.1")
+        port = int(inst.connection.get("port") or 6666)
+        self._ensure_launch(inst, host, port)
+        client = ocd.TclClient(host, port, timeout=4.0)
+        try:
+            client.connect()
+        except Exception:
+            self._stop_launch(inst, force=True)
+            raise
+        src = AttachedSource(host, port, client)
+        client.install_reader()
+        try:  # cpuid 读不到不算失败（自定义设备不一定有内核寄存器）
+            src.cpuid = client.read_words(0xE000ED00, 1)[0]
+        except Exception:
+            src.cpuid = None
+        try:
+            inst.chip = self._probe_source_chip(inst, src)
+        except Exception:
+            inst.chip = None
         return src
 
     def disconnect_source(self, source_id: str, quiet: bool = False) -> Dict[str, Any]:
@@ -6103,6 +6114,9 @@ class Handler(BaseHTTPRequestHandler):
                     "openocd": (qs.get("root") or [""])[0],
                     "arch": (qs.get("arch") or [""])[0],
                 }))
+            if path == "/api/sources/kinds":
+                # 源类型注册表：前端按这份描述渲染连接方式与字段，不再硬编码
+                return self._json({"ok": True, "kinds": sources.describe_all()})
             if path == "/api/sources":
                 manager = getattr(self.app, "manager", None)
                 return self._json(manager.status() if manager else {"ok": False, "sources": []})

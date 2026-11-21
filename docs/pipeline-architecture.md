@@ -788,3 +788,27 @@ MOTORSCOPE_HW=1 MOTORSCOPE_PROBE=h7tool \
 | **SampleStore** | 只追加的样本事实；环形 + 段文件 |
 | **Frame** | 显示投影，不落盘 |
 | **seq** | Pipeline 的事件序号，唯一的配置版本号 |
+
+## 附录 D：信号源模块（sources/）
+
+每种连接方式一个独立模块，注册进包级注册表，`scope_server` 与前端都不再
+switch(kind)：
+
+```
+sources/
+  base.py          SourceKind 基类 + ConnectionSpec/LaunchSpec + register()
+  hid_debugger.py  openocd：CMSIS-DAP/DAPLink，服务自己起 openocd.exe
+  attach.py        attach：外部 TCL 端点（CH906A 等自定义调试器）
+  sim.py           sim：仿真，不碰硬件
+```
+
+约定：
+
+* 每模块声明自己的连接字段（`ConnectionSpec`）与硬件启动（`LaunchSpec`），
+  实现 `open()`/`teardown()`；模块之间不互相 import。
+* 新增一种调试器 = 新建 `sources/<kind>.py` + `@register`，服务端
+  `SOURCE_KINDS`、`/api/sources/kinds`、前端"连接方式"下拉自动跟上。
+* 连接参数只保留本 kind 声明的字段（`ConnectionSpec.normalize`），杂键不落盘。
+* 一颗物理探针同时只归一个源（`SourceManager._check_probe_exclusive`）。
+* `GET /api/sources/kinds` 返回注册表描述表（字段/默认值/是否需要机型），
+  前端专用面板（openocd/attach）之外的新 kind 自动渲染通用字段表。
