@@ -32,9 +32,17 @@ LISTENER = (
 
 class LaunchTest(unittest.TestCase):
     def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp(prefix="ms-launch-")
         self.mgr = scope_server.SourceManager.__new__(scope_server.SourceManager)
         self.logs = []
-        self.mgr.app = SimpleNamespace(add_log=lambda m: self.logs.append(m))
+        # runtime_dir 指到临时目录：拉起日志不该落进真实的 runtime/
+        self.mgr.app = SimpleNamespace(add_log=lambda m: self.logs.append(m),
+                                       args=SimpleNamespace(runtime_dir=self.tmp))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def make_inst(self, port):
         inst = scope_server.SourceInstance("t1", "T1", "attach", "", 20.0,

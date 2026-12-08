@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+import struct
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -338,6 +339,94 @@ class RecordCacheTest(unittest.TestCase):
         self._append(60, t0=5000.0)
         self.assertEqual(self.cache.info()["session"], sid)
         self.assertTrue(self.cache.info()["saved"])
+
+
+class MissingValueBlockTest(unittest.TestCase):
+    """缺帧不能伪装成整数：V2 用位图存缺失，V1 旧块仍按原样读。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ms-cache-null-")
+        self.cache = RecordCache(self.tmp, limit_bytes=32 * 1024 * 1024,
+                                 block_points=10, enabled=True, flush_seconds=0.1)
+
+    def tearDown(self):
+        try:
+            self.cache.close()
+        except Exception:
+            pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _block_path(self):
+        sid = _session_dirs(self.tmp)[0]
+        names = sorted(f for f in os.listdir(os.path.join(self.tmp, sid))
+                       if f.endswith(".bin"))
+        return os.path.join(self.tmp, sid, names[0])
+
+    def test_none_roundtrip_and_int_collision(self):
+        self.cache.configure(SIGS_1)
+        nan_bits = -107374176  # 旧实现用 0x7fc00000 占位；真值必须原样读出
+        self.cache.append(1000.0, [5])
+        self.cache.append(1010.0, [None])
+        self.cache.append(1020.0, [nan_bits])
+        self.assertTrue(self.cache.flush(2.0))
+        rows = read_block(self._block_path())
+        self.assertEqual([r[1][0] for r in rows], [5, None, nan_bits])
+        self.assertEqual(block_header(self._block_path())["version"], CACHE_VERSION)
+        win = self.cache.window(0, 5000, 100)
+        self.assertEqual([r[1][0] for r in win["samples"]], [5, None, nan_bits])
+
+    def test_float_column_none_and_nan(self):
+        sigs = [{"id": "f", "name": "f", "float": True, "scale": 1.0, "offset": 0.0}]
+        self.cache.configure(sigs)
+        self.cache.append(1000.0, [1.5])
+        self.cache.append(1010.0, [None])
+        self.cache.append(1020.0, [float("nan")])
+        self.assertTrue(self.cache.flush(2.0))
+        win = self.cache.window(0, 5000, 100)
+        vals = [r[1][0] for r in win["samples"]]
+        self.assertEqual(vals[0], 1.5)
+        self.assertIsNone(vals[1])
+        self.assertIsNone(vals[2])
+
+    def test_legacy_v1_block_still_readable(self):
+        header = struct.pack("<4sHHIdII", MAGIC, 1, 1, 1, 1000.0, 2, 0)
+        legacy = header + struct.pack("<i", 10) + struct.pack("<ii", 7, 8)
+        path = os.path.join(self.tmp, "legacy.bin")
+        with open(path, "wb") as f:
+            f.write(zlib.compress(legacy))
+        self.assertEqual(read_block(path),
+                         [[1000.0, [7]], [1010.0, [8]]])
+        self.assertEqual(block_header(path)["version"], 1)
+
+    def test_rejects_truncated_v2_bitmap(self):
+        header = struct.pack("<4sHHIdII", MAGIC, CACHE_VERSION, 1, 1, 1000.0, 2, 0)
+        payload = header + struct.pack("<i", 10) + struct.pack("<ii", 1, 2)
+        path = os.path.join(self.tmp, "bad.bin")
+        with open(path, "wb") as f:
+            f.write(zlib.compress(payload))
+        with self.assertRaises(ValueError):
+            read_block(path)
+
+    def test_window_default_axis_of_recovered_session(self):
+        self.cache.configure(SIGS_1)
+        for i in range(5):
+            self.cache.append(5000.0 + i * 10, [i])
+        self.assertTrue(self.cache.flush(2.0))
+        self.cache.close()
+        # 模拟跨进程恢复：t0 与块时间同轴，默认窗口不能把 base 加两遍
+        self.cache = RecordCache(self.tmp, block_points=10, enabled=True)
+        meta_path = os.path.join(self.tmp, _session_dirs(self.tmp)[0], "meta.json")
+        meta = _meta(self.tmp, _session_dirs(self.tmp)[0])
+        meta["recovered"] = True
+        meta["t0"] = 5000.0
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+        self.cache = RecordCache(self.tmp, block_points=10, enabled=True)
+        sess = _session_dirs(self.tmp)[0]
+        win = self.cache.window(max_points=100, session=sess)
+        self.assertEqual([r[1][0] for r in win["samples"]], [0, 1, 2, 3, 4])
+        self.assertEqual(win["start"], 0.0)
+        self.assertEqual(win["end"], 40.0)
 
 
 if __name__ == "__main__":

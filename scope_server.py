@@ -59,6 +59,8 @@ from record_cache import RecordCache
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DEFAULT = os.path.abspath(os.path.join(HERE, "..", ".."))
 WORKSPACE_PATH = os.path.join(HERE, "runtime", "workspace.json")
+# /api/history 默认抽稀预算：只决定一次最多回多少点，不影响窗口覆盖范围。
+HISTORY_POINTS = 50000
 
 # 编译/烧录串行化：避免双击或两个标签页同时开 UV4 抢 H7-TOOL。
 FLASH_LOCK = threading.Lock()
@@ -235,17 +237,89 @@ def _is_adapter_retryable(exc: BaseException) -> bool:
         "could not claim interface",
         "libusb_error",
         "no cmsis-dap device",
+        "invalid command name",
+        "unknown command",
+        "adapter serial",
+        # WinUSB(v2) 后端在 WCH-Link 上有时不报致命行、只是挂着；
+        # start() 超时也必须允许换 cmsis-dap-v1.cfg / 换序列号重试，
+        # 否则永远走不到能用的 HID(v1) 后端。
+        "等待 openocd 启动超时",
     )
     return any(k in text for k in keys)
 
 
-def tcp_port_open(host: str, port: int, timeout: float = 0.6) -> bool:
-    """探测 host:port 是否可连（用于自定义源服务/面板是否已运行）。"""
+# 端口探测缓存：{ (host, port, timeout): (结果, 到期时刻) }
+# status_payload 每秒被每个 SSE 客户端调用一次，里面每个源要做 2 次 TCP 探测。
+# 端点不可达（丢包/防火墙）时 create_connection 会**阻塞满 timeout**（0.4s），
+# 多源叠加直接卡住 SSE 线程 → 页面“1 秒才刷新一次”。所以：
+#   1) 结果缓存（成功 1s / 失败 1.5s），同一端口不重复探测；
+#   2) 探测放到独立线程，调用方最多等很短时间，超时先返回“上次结果”。
+_PROBE_CACHE: Dict[Any, Any] = {}
+_PROBE_LOCK = threading.Lock()
+_PROBE_BUDGET = 0.05            # 调用方可接受的等待上限（秒）
+
+
+def _probe_sync(host: str, port: int, timeout: float) -> bool:
     try:
-        with socket.create_connection((str(host or "127.0.0.1"), int(port)), timeout=timeout):
+        with socket.create_connection((host, port), timeout=timeout):
             return True
     except OSError:
         return False
+
+
+def tcp_port_open(host: str, port: int, timeout: float = 0.6,
+                  fresh: bool = True) -> bool:
+    """探测 host:port 是否可连（用于自定义源服务/面板是否已运行）。
+
+    **非阻塞**：结果缓存 1~1.5s；缓存过期时后台线程去探，调用方最多等
+    ``_PROBE_BUDGET``（50ms），超时先返回上次结果。这样 status_payload
+    永远不会被不可达端点拖住（那会让 SSE 每秒卡 0.4s×源数）。
+    """
+    try:
+        host = str(host or "127.0.0.1")
+        port = int(port)
+    except (TypeError, ValueError):
+        return False
+    if port <= 0:
+        return False
+    key = (host, port)
+    if fresh:
+        # 低频、需要“当前真实状态”的调用（launch 就绪轮询、手动刷新）走直读，
+        # 不受缓存影响；高频的 status 路径仍走缓存避免阻塞。
+        return _probe_sync(host, port, timeout)
+    now = time.monotonic()
+    with _PROBE_LOCK:
+        hit = _PROBE_CACHE.get(key)
+        if hit is not None:
+            ok, expires, inflight = hit
+            if now < expires:
+                return ok
+            if inflight:
+                # 上一轮探测还没回来：先给上次结果，别阻塞
+                return ok
+        else:
+            ok = False
+        _PROBE_CACHE[key] = (ok, now + 1.5, True)
+
+    done = threading.Event()
+    box: List[bool] = [ok]
+
+    def run() -> None:
+        res = _probe_sync(host, port, timeout)
+        with _PROBE_LOCK:
+            box[0] = res
+            _PROBE_CACHE[key] = (res, time.monotonic() + (1.0 if res else 1.5), False)
+        done.set()
+
+    try:
+        threading.Thread(target=run, name="tcp-probe-%s:%s" % (host, port),
+                         daemon=True).start()
+    except Exception:
+        return ok
+    done.wait(_PROBE_BUDGET)
+    with _PROBE_LOCK:
+        cur = _PROBE_CACHE.get(key)
+    return box[0] if cur is None else cur[0]
 
 
 def resolve_source_path(raw: str) -> str:
@@ -434,7 +508,7 @@ import ocd  # noqa: E402  (同目录)
 class Signal:
     __slots__ = ("id", "name", "addr", "size", "signed", "shift", "width",
                  "scale", "offset", "unit", "color", "step", "visible", "axis",
-                 "is_float", "source", "key")
+                 "is_float", "source", "key", "valid_min", "valid_max")
 
     def __init__(self, data: Dict[str, Any]):
         raw_id = str(data.get("id") or data.get("name") or "")
@@ -470,6 +544,22 @@ class Signal:
         ))
         self.scale = float(data.get("scale") or 1.0)
         self.offset = float(data.get("offset") or 0.0)
+
+        def _bound(*names):
+            for name in names:
+                raw = data.get(name)
+                if raw is None or raw == "":
+                    continue
+                try:
+                    return float(raw)
+                except (TypeError, ValueError):
+                    continue
+            return None
+
+        # 可选：该通道合法物理量范围。超出就按坏读处理（不画不记数值），
+        # 用来挡“适配器静默返回错位字”这类日志里看不出来的腐坏。
+        self.valid_min = _bound("valid_min", "min", "range_min")
+        self.valid_max = _bound("valid_max", "max", "range_max")
         if data.get("unit") is not None:
             self.unit = str(data.get("unit") or "")
         else:
@@ -488,6 +578,10 @@ class Signal:
             "step": self.step, "visible": self.visible,
             "source": self.source, "key": self.key,
         }
+        if self.valid_min is not None:
+            d["valid_min"] = self.valid_min
+        if self.valid_max is not None:
+            d["valid_max"] = self.valid_max
         if self.width:
             d["bit"] = [self.shift, self.width]
         if self.is_float:
@@ -645,6 +739,8 @@ class OpenOcdSource(Source):
                 # 先尝试运行中读（SBA / 硬件采样）；WCH-Link 当前不支持则回退 halt
                 try:
                     words = self.client.read_regions(regions)
+                except (ocd.OcdTransportError, ocd.OcdReadIntegrityError):
+                    raise
                 except Exception:
                     self.try_nohalt = False
             if words is None:
@@ -676,6 +772,8 @@ class OpenOcdSource(Source):
             if self.try_nohalt:
                 try:
                     return self.client.read_regions([(addr, 1)])[0]
+                except (ocd.OcdTransportError, ocd.OcdReadIntegrityError):
+                    raise
                 except Exception:
                     self.try_nohalt = False
             return self.client.read_regions_halt([(addr, 1)])[0]
@@ -719,6 +817,11 @@ class OpenOcdSource(Source):
             "serial": p.serial,
             "cpuid": self.cpuid,
             "plan": self.plan_stats(),
+            # 批读完整性校验是否真开着（capture 握手失败会降级）
+            "integrity": {
+                "checked": bool(getattr(self.client, "checked_reads", False)),
+                "error": str(getattr(self.client, "check_error", "") or ""),
+            },
         }
 
 
@@ -760,7 +863,9 @@ class AttachedSource(Source):
         self.client.close()
 
     def info(self) -> Dict[str, Any]:
-        return {"kind": "attach", "connected": self.client.connected,
+        client = self.client
+        return {"kind": "attach",
+                "connected": bool(getattr(client, "connected", False)),
                 "host": self.host, "port": self.port, "cpuid": self.cpuid,
                 "plan": self.plan_stats()}
 
@@ -1112,7 +1217,7 @@ def _remap_history_rows(rows, old_signals: Sequence["Signal"],
 
 
 class Sampler(threading.Thread):
-    def __init__(self, hub: Hub, cache=None):
+    def __init__(self, hub: Hub, cache=None, history_points: int = 40000):
         super().__init__(name="motor-scope-sampler", daemon=True)
         self.hub = hub
         self.recorder = Recorder()
@@ -1134,28 +1239,49 @@ class Sampler(threading.Thread):
         self.generation = 0
         self._rate_t0 = time.monotonic()
         self._rate_n = 0
-        self.history: Deque[List[Any]] = deque(maxlen=40000)
+        # 内存历史是定长环形缓冲：容量 ÷ 采样率 = 可回看的秒数
+        # （默认 40000 点，200 Hz 即 200 s）。更早的数据只在录制缓存里。
+        try:
+            self.history_limit = max(1000, min(1000000, int(history_points or 40000)))
+        except (TypeError, ValueError):
+            self.history_limit = 40000
+        self.history: Deque[List[Any]] = deque(maxlen=self.history_limit)
         self._sig_key: Any = None
 
     # ---- 配置 ----
     def set_source(self, source: Optional[Source]) -> None:
         with self._cond:
+            changed = self.source is not source
             self.source = source
-            self.generation += 1
-            self.error = ""
-            self._cond.notify_all()
-        self._wake.set()
+            if changed:
+                self.generation += 1
+                self.error = ""
+                self._cond.notify_all()
+        if changed:
+            self._wake.set()
 
     def set_rate(self, rate: float) -> None:
         with self._cond:
-            self.rate = float(rate)
+            new_rate = float(rate)
+            if abs(new_rate - float(self.rate)) <= 1e-9:
+                return
+            self.rate = new_rate
             self.generation += 1
             self._cond.notify_all()
+        self._wake.set()
 
     def set_signals(self, signals: Sequence[Signal], rate: float) -> None:
         key = tuple((s.key, s.addr, s.size, s.shift, s.width, s.is_float) for s in signals)
+        meta_key = tuple((s.key, s.scale, s.offset, s.unit, s.signed, s.color, s.axis)
+                         for s in signals)
+        new_rate = max(1.0, min(500.0, float(rate or 100)))
         with self._cond:
             changed = key != self._sig_key
+            meta_changed = meta_key != getattr(self, "_sig_meta_key", None)
+            rate_changed = abs(new_rate - float(self.rate)) > 1e-9
+            if not changed and not meta_changed and not rate_changed:
+                # 通道构成、标定与速率均未变化：不惊动采样线程、不触发缓存重配
+                return
             if changed:
                 # 通道集合变了：按 signal.key/地址/宽度重排历史，保留仍然存在的
                 # 通道；新通道补 None。直接 clear 会让页面打开时历史波形闪一下
@@ -1168,16 +1294,17 @@ class Sampler(threading.Thread):
                 elif not signals:
                     self.history.clear()
                 self._sig_key = key
+            self._sig_meta_key = meta_key
             self.signals = list(signals)
-            self.rate = max(1.0, min(500.0, float(rate or 100)))
+            self.rate = new_rate
             # 只有列构成变了才让 Agent 的 cursor 作废; 页面重连重复下发同一套
             # 配置时不能把 generation 推高, 否则 long-poll 会被误判为 reset.
             if changed:
                 self.generation += 1
             self.error = ""
             self._cond.notify_all()
-        # 缓存列约定变化时开新会话；不阻塞采样线程
-        if self.cache is not None:
+        # 缓存列约定或标定变化时通知缓存；不阻塞采样线程
+        if (changed or meta_changed) and self.cache is not None:
             try:
                 self.cache.configure([s.to_dict() for s in self.signals])
             except Exception:
@@ -1216,6 +1343,11 @@ class Sampler(threading.Thread):
                 if values and all(v is None for v in values):
                     with self._lock:
                         self.error = ""
+                        self.rate_actual = 0.0
+                        self._rate_n = 0
+                        self._rate_t0 = t0
+                    self._pace(t0 + 1.0 / max(0.1, rate))
+                    next_t = time.monotonic()
                     continue
                 t_ms = (t0 - self.epoch) * 1000.0
                 self.samples += 1
@@ -1262,13 +1394,14 @@ class Sampler(threading.Thread):
                 next_t = time.monotonic()
 
     def _pace(self, deadline: float) -> bool:
-        """睡到 deadline; 返回是否在 deadline 之前被配置变更唤醒.
+        """睡到 deadline；返回是否在 deadline 之前被配置变更唤醒。
 
-        Windows 上 Event.wait(timeout) 走系统定时器: 进程没调
-        timeBeginPeriod(1) 时最小 15.6ms, 调了也有 ~1ms 的过冲. 所以
-        先按“deadline 前 1.5ms”等, 最后这点用自旋补齐; 否则 250/300 Hz
-        这种目标会被定时器粒度直接吃掉 (0.5ms 的 sleep 变成 1.5ms).
-        自旋最多 ~1.5ms/轮, 100Hz 时约 5% 一个核.
+        **不末段自旋**：CPython 的忙等会反复抢占 GIL，多个源线程 + 采样线程
+        一起自旋时会把 HTTP/SSE 线程饿死（页面表现为“1 秒才刷新一次”）。
+        精度靠“绝对 deadline 排程”保证：单轮 Event.wait 的过冲不累积。
+
+        Windows 上需 `timeBeginPeriod(1)`（main 里已调），否则等待粒度
+        15.6ms 会吃掉 250/300Hz 周期。
         """
         while True:
             if self._wake.is_set():
@@ -1277,13 +1410,10 @@ class Sampler(threading.Thread):
             remain = deadline - time.monotonic()
             if remain <= 0:
                 return False
-            if remain > 0.0025:
-                self._wake.wait(min(remain - 0.0015, 1.0))
+            self._wake.wait(remain)
+            if self._wake.is_set():
                 self._wake.clear()
-            else:
-                while time.monotonic() < deadline:
-                    pass
-                return False
+                return True
 
     def history_snapshot(self, seconds: float = 60.0) -> List[List[Any]]:
         with self._lock:
@@ -1291,6 +1421,160 @@ class Sampler(threading.Thread):
                 return []
             cutoff = self.last_t - max(1.0, min(180.0, seconds)) * 1000.0
             return [row for row in self.history if row[0] >= cutoff]
+
+    # ---- 录制缓存兜底 -------------------------------------------------
+    def _cache_rows(self, start: float, end: float,
+                    max_points: int) -> List[List[Any]]:
+        """从录制缓存取 [start, end]，按当前通道集重排列（缺列补 None）。"""
+        cache = getattr(self, "cache", None)
+        if cache is None or not getattr(cache, "enabled", False):
+            return []
+        if end <= start:
+            return []
+        try:
+            res = cache.window(float(start), float(end), int(max_points))
+        except Exception as exc:
+            self.cache_error = "读录制缓存失败: %s" % exc
+            return []
+        rows = res.get("samples") or []
+        if not rows:
+            return []
+        slot: Dict[str, int] = {}
+        for i, sig in enumerate(res.get("signals") or []):
+            key = str(sig.get("key") or "")
+            if key:
+                slot[key] = i
+        with self._lock:
+            signals = list(self.signals)
+        out: List[List[Any]] = []
+        for item in rows:
+            try:
+                t, vals = item[0], item[1]
+            except (TypeError, IndexError):
+                continue
+            out.append([t, [
+                # 缓存里没有的通道给 None：和“该源当时没采样”语义一致
+                vals[slot[key]] if key in slot and slot[key] < len(vals) else None
+                for key in (getattr(sig, "key", "") for sig in signals)
+            ]])
+        return out
+
+    @staticmethod
+    def _decimate_rows(rows: List[List[Any]], max_points: int):
+        """按索引均匀抽稀（保留首尾）。抽稀只减点，不缩窗口。"""
+        n = len(rows)
+        if max_points <= 0 or n <= max_points:
+            return rows, False
+        step = n / float(max_points)
+        out = [rows[min(n - 1, int(i * step))] for i in range(max_points)]
+        out[-1] = rows[-1]
+        return out, True
+
+    def history_between(self, start: Optional[float], end: Optional[float],
+                        max_points: int = HISTORY_POINTS) -> Dict[str, Any]:
+        """统一读取：[start, end] 内的样本，内存不够就用录制缓存补齐。
+
+        窗口是**语义**，不受 180 秒/40000 点限制；`max_points` 只控制抽稀，
+        超过就均匀抽稀（保留首尾），绝不把窗口截短。
+        """
+        with self._lock:
+            rows = list(self.history)
+            latest = rows[-1][0] if rows else None
+            oldest = rows[0][0] if rows else None
+        try:
+            t1 = float(end) if end is not None else (latest if latest is not None else 0.0)
+        except (TypeError, ValueError):
+            t1 = latest or 0.0
+        try:
+            t0 = float(start) if start is not None else (
+                oldest if oldest is not None else 0.0)
+        except (TypeError, ValueError):
+            t0 = oldest or 0.0
+        if t1 < t0:
+            t0, t1 = t1, t0
+        mem_part = [r for r in rows if t0 <= r[0] <= t1]
+        gaps: List[Tuple[float, float]] = []
+        if oldest is None or latest is None:
+            gaps = [(t0, t1)]
+        else:
+            if t0 < oldest:
+                gaps.append((t0, min(t1, oldest)))
+            if t1 > latest:
+                gaps.append((max(t0, latest), t1))
+        parts: List[List[List[Any]]] = []
+        has_cache = False
+        try:
+            budget = max(1, int(max_points))
+        except (TypeError, ValueError):
+            budget = HISTORY_POINTS
+        for g0, g1 in gaps:
+            if g1 <= g0:
+                continue
+            cached = self._cache_rows(g0, g1, budget)
+            if cached:
+                parts.append(cached)
+                has_cache = True
+        if mem_part:
+            parts.append(mem_part)
+        merged: List[List[Any]] = []
+        for part in parts:
+            merged.extend(part)
+        merged.sort(key=lambda r: r[0])
+        uniq: List[List[Any]] = []
+        for row in merged:
+            if uniq and abs(row[0] - uniq[-1][0]) < 0.05:
+                continue
+            uniq.append(row)
+        sampled, decimated = self._decimate_rows(uniq, budget)
+        # 只有真正用上缓存里的点才算 cache/mixed：边界重复点被去重掉时
+        # 不该把纯内存结果标成 mixed。
+        mem_times = {row[0] for row in mem_part}
+        used_cache = any(row[0] not in mem_times for row in uniq)
+        if used_cache and mem_part:
+            origin = "mixed"
+        elif used_cache:
+            origin = "cache"
+        else:
+            origin = "memory"
+        return {
+            "samples": sampled,
+            "signals": self._signals_meta(),
+            "source": origin,
+            "requested_start": t0,
+            "requested_end": t1,
+            "start": sampled[0][0] if sampled else None,
+            "end": sampled[-1][0] if sampled else None,
+            "count": len(uniq),
+            "returned": len(sampled),
+            "decimated": decimated,
+            "max_points": budget,
+            "memory_oldest": oldest,
+            "memory_latest": latest,
+            "generation": self.generation,
+            "run_id": self.epoch,
+            "retention": self.retention_info(),
+        }
+
+    def history_snapshot_ext(self, seconds: float = 60.0) -> Tuple[List[List[Any]], str]:
+        """回看 seconds 秒：内存不够就自动从录制缓存补前面那段。"""
+        try:
+            seconds = float(seconds)
+        except (TypeError, ValueError):
+            seconds = 60.0
+        rows = self.history_snapshot(seconds)
+        with self._lock:
+            latest = self.history[-1][0] if self.history else None
+            oldest = self.history[0][0] if self.history else None
+        if latest is None or oldest is None:
+            return rows, "memory"
+        want = max(1.0, seconds) * 1000.0
+        if want <= max(1.0, latest - oldest):
+            return rows, "memory"
+        head = self._cache_rows(max(0.0, latest - want), oldest - 0.001,
+                                max(1, min(self.history_limit, len(rows) + 1000)))
+        if not head:
+            return rows, "memory"
+        return head + rows, "mixed"
 
     def history_window(self, start: Optional[float] = None,
                        end: Optional[float] = None) -> Dict[str, Any]:
@@ -1326,13 +1610,46 @@ class Sampler(threading.Thread):
     def _signals_meta(self) -> List[Dict[str, Any]]:
         return [s.to_dict() for s in self.signals]
 
+    def app_wall_start_ms(self) -> Optional[float]:
+        """t_ms 对应的墙钟起点（由 App 注入；独立用 Sampler 时为空）。"""
+        fn = getattr(self, "wall_start", None)
+        if callable(fn):
+            try:
+                return fn()
+            except Exception:
+                return None
+        return None
+
+    def retention_info(self) -> Dict[str, Any]:
+        """内存历史能回看多久、以及更早的数据兜底在哪（录制缓存）。"""
+        with self._lock:
+            rows = list(self.history)
+        oldest = rows[0][0] if rows else None
+        latest = rows[-1][0] if rows else None
+        cache_enabled = bool(getattr(self.cache, "enabled", False))
+        return {
+            "points": self.history_limit,
+            "count": len(rows),
+            "oldest": oldest,
+            "latest": latest,
+            "span_ms": (latest - oldest) if (oldest is not None and latest is not None) else None,
+            "cache_enabled": cache_enabled,
+            "api": ("GET /api/history?start=<t_ms>&end=<t_ms>&max_points=N（运行时间轴）"
+                    " 或 ?wall_start=<epoch_ms>&wall_end=<epoch_ms>（现实时间轴）；"
+                    "窗口不受点数限制，max_points 只抽稀"),
+            "hint": ("越界部分自动从录制缓存补齐；跨进程重启的历史用 "
+                     "/api/record-cache/window?session=<uid>&start=&end= 读。"
+                     + ("当前已开启录制缓存" if cache_enabled
+                        else "当前未开启录制缓存（--no-record-cache），内存窗口外的数据服务端已不再保留")),
+        }
+
     def history_before(self, before: Optional[float] = None, limit: int = 1000) -> Dict[str, Any]:
         """读 before 之前的最近 limit 点; before 缺省=最新, 立即返回."""
         try:
             limit = int(limit)
         except (TypeError, ValueError):
             limit = 1000
-        limit = max(1, min(40000, limit))
+        limit = max(1, min(self.history_limit, limit))
         with self._lock:
             rows = list(self.history)
             signals = self._signals_meta()
@@ -1355,11 +1672,25 @@ class Sampler(threading.Thread):
                 end += 1
             start = max(0, end - limit)
             selected = rows[start:end]
+            source = "memory"
+            if not selected and before < oldest:
+                # 内存窗口外的分页：直接问录制缓存，别让调用方撞墙
+                period = 1000.0 / max(0.1, float(self.rate or 100.0))
+                span = max(period, period * float(limit) * 1.5)
+                cached = self._cache_rows(max(0.0, before - span), before + period * 0.5,
+                                          max(1, limit))
+                if cached:
+                    selected = cached[-limit:]
+                    source = "cache"
+                    gap = False
             cursor = selected[-1][0] if selected else before
             return {"signals": signals, "samples": selected, "cursor": cursor,
                     "oldest": oldest, "latest": latest, "gap": gap,
                     "reset": False, "generation": generation, "count": len(selected),
-                    "run_id": self.epoch}
+                    "run_id": self.epoch, "retention": self.retention_info(),
+                    "source": source,
+                    # t_ms 与墙钟的唯一换算依据：wall_ms = wall_start_ms + t_ms
+                    "wall_start_ms": self.app_wall_start_ms()}
 
     def history_after(self, after: Optional[float] = None, limit: int = 1000,
                       timeout: float = 20.0) -> Dict[str, Any]:
@@ -1368,7 +1699,7 @@ class Sampler(threading.Thread):
             limit = int(limit)
         except (TypeError, ValueError):
             limit = 1000
-        limit = max(1, min(40000, limit))
+        limit = max(1, min(self.history_limit, limit))
         try:
             timeout = float(timeout)
         except (TypeError, ValueError):
@@ -1471,8 +1802,52 @@ def _source_color(index: int) -> str:
     return PALETTE[int(index) % len(PALETTE)]
 
 
+def debugger_identity(kind: str, connection: Optional[Dict[str, Any]],
+                      source_id: str = "") -> str:
+    """调试器身份：只由“用哪颗探针 / 哪个端点”决定，与机型、页面无关。
+
+    - OpenOCD：有 USB serial 用 serial（同款多设备也能区分）；没有 serial 时
+      退化为 openocd 根目录 + interface + target，保证“同一个调试参数”稳定。
+    - 附加 TCL（CH906A 等桥）：host:port。
+    - 仿真：本身不是一个硬件调试器，给一个稳定的 sim:<sid>。
+
+    这是分层模型里“调试器”这一层的身份键；``SourceInstance`` 是“机型 ↔ 调试器”
+    的绑定，换机型不应改变这个键。
+    """
+    kind = str(kind or "openocd").lower()
+    conn = dict(connection or {})
+    if kind == "openocd":
+        serial = str(conn.get("serial") or "").strip()
+        if serial:
+            return "dap:" + serial.lower()
+        parts = [str(conn.get(k) or "").strip()
+                 for k in ("openocd", "iface", "target")]
+        return "ocd:" + "|".join(parts)
+    if kind == "attach":
+        host = str(conn.get("host") or "127.0.0.1").strip() or "127.0.0.1"
+        try:
+            port = int(conn.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        return "tcl:%s:%s" % (host, port)
+    if kind == "sim":
+        return "sim:" + str(source_id or "default")
+    return "%s:%s" % (kind, source_id or "")
+
+
 class SourceInstance:
-    """一个输入源实例 = profile/catalog + 连接 + 选中信号 + 状态。"""
+    """一个输入源实例 = 机型 ↔ 调试器 的**绑定** + 采样集 + 状态。
+
+    分层模型里它不是“一个页面”，也不是“一颗调试器”，而是两者之间的绑定：
+
+      machine   = ``profile_id``（芯片 + 符号表 AXF/SVD + 默认参数）
+      debugger  = ``debugger_identity(kind, connection)``（探针/端点，独立于机型）
+      params    = ``connection`` / ``launch``（调试参数，挂在绑定上）
+      view      = 前端按机型保存（不在这里）
+
+    换机型只改 ``profile_id`` 并重映射 ``signals``；换调试器只改
+    ``kind/connection``。两者都不需要新建页面。
+    """
 
     def __init__(self, sid: str, label: str, kind: str = "openocd",
                  profile_id: str = "", rate: float = 100.0,
@@ -1489,11 +1864,16 @@ class SourceInstance:
         self.color = color or ""
         self.profile: Dict[str, Any] = {}
         self.catalog: Dict[str, Any] = {}
+        # 绑定的调试器在注册表里的 id（与 profile 解耦；换机型不变）
+        self.debugger_id: str = ""
         self.arch = "cw32"
         self.mcu = ""
         self.chip: Optional[Dict[str, Any]] = None
         self.backend: Optional[Source] = None
         self.signals: List[Signal] = []
+        # 每机型独立的调试参数（target/iface/arch）：同一颗调试器换绑机型时，
+        # 不该把上一个机型的 n32g003.cfg 带到 LKS32-FOC 上。
+        self.params_by_machine: Dict[str, Dict[str, Any]] = {}
         self.error = ""
         self.connected = False
         # 关闭的源不参与采样、不写录制；历史仍可回看。
@@ -1505,6 +1885,26 @@ class SourceInstance:
         self.duty = 0.0
         self.next_due = 0.0
         self.last_values: Dict[str, Any] = {}
+        self.last_read_at: Optional[float] = None
+        self.recovering = False
+        # 被拒收的坏读 / 重建会话的次数：给页面看“这里掉过点”
+        self.drops = 0
+        self.recoveries = 0
+        # 每通道最近被接受的 |值|（自适应判据用，防“静默错位”那种日志里看不出来的腐坏）
+        self._recent_abs: Dict[str, Deque[float]] = {}
+        self._last_raw: Dict[str, Tuple[Any, int]] = {}
+        self.suspect = ""
+        self._suspect_since = 0.0
+        self.last_bad: Dict[str, Any] = {}
+        # None=按源类型自动（只对真实调试器启用）；True/False=显式覆盖
+        self.filter_suspect: Optional[bool] = None
+        self._last_rebuild = 0.0
+        self._error_since = 0.0
+        self.session = secrets.token_hex(8)
+        # 本次成功连接的签名（kind + 机型 + 连接参数）：用于 connect 幂等，
+        # 避免页面/脚本重复“连接”时先断开再重开，制造采样空洞。
+        self.connect_sig: Any = None
+        self.lifecycle = threading.RLock()
         self.worker: Optional["SourceWorker"] = None
         # 自定义源自动启动配置 {cmd, cwd, timeout}（来自 profile.launch 或源自身）
         self.launch: Dict[str, Any] = {}
@@ -1535,7 +1935,7 @@ class SourceInstance:
             host = "127.0.0.1"
         return "http://%s:%s/" % (host, int(wp))
 
-    def _panel_running(self) -> bool:
+    def _panel_running(self, fresh: bool = True) -> bool:
         url = self._panel_url()
         if not url:
             return False
@@ -1543,9 +1943,9 @@ class SourceInstance:
         host = str((self.connection or {}).get("host") or "127.0.0.1")
         if host in ("0.0.0.0", "::", ""):
             host = "127.0.0.1"
-        return tcp_port_open(host, wp, timeout=0.4)
+        return tcp_port_open(host, wp, timeout=0.4, fresh=fresh)
 
-    def _service_running(self) -> bool:
+    def _service_running(self, fresh: bool = True) -> bool:
         """attach 源：外部 TCL 服务是否已运行（未运行时连接会自动拉起）。"""
         if self.kind != "attach":
             return False
@@ -1553,16 +1953,18 @@ class SourceInstance:
         port = int((self.connection or {}).get("port") or 0)
         if not port:
             return False
-        return tcp_port_open(host, port, timeout=0.4)
+        return tcp_port_open(host, port, timeout=0.4, fresh=fresh)
 
     def _tcl_endpoint(self) -> str:
         """当前后端的 TCL 端点（openocd 自带 tcl_port；attach 即接入的外部端点）。"""
         cl = getattr(self.backend, "client", None)
-        if cl is None or not self.connected:
+        host = getattr(cl, "host", None)
+        port = getattr(cl, "port", None)
+        if host is None or port is None or not self.connected:
             return ""
         try:
-            return "%s:%d" % (cl.host, int(cl.port))
-        except Exception:
+            return "%s:%d" % (host, int(port))
+        except (TypeError, ValueError):
             return ""
 
     def to_workspace(self) -> Dict[str, Any]:
@@ -1575,18 +1977,39 @@ class SourceInstance:
             sigs.append(d)
         return {
             "id": self.id, "label": self.label, "kind": self.kind,
-            "profile": self.profile_id, "rate": self.rate,
+            # schema 3 语义：machine = 机型，debugger = 调试器身份；
+            # 保留 profile 字段让旧版本/旧脚本继续可读。
+            "profile": self.profile_id, "machine": self.profile_id,
+            "debugger": self.debugger_id or debugger_identity(self.kind, self.connection, self.id),
+            "rate": self.rate,
             "color": self.color, "connection": dict(self.connection),
             "enabled": bool(self.enabled),
+            "filter_suspect": self.filter_suspect,
             "launch": dict(self.launch or {}),
+            # 每机型独立的调试参数（target/iface/arch），换绑时按新机型回填
+            "params_by_machine": {
+                str(k): dict(v) for k, v in (self.params_by_machine or {}).items()
+                if isinstance(v, dict)
+            },
             "started_at_ms": self.started_at_ms, "signals": sigs,
         }
 
     def status(self) -> Dict[str, Any]:
         catalog = self.catalog or {}
+        dbg = debugger_identity(self.kind, self.connection, self.id)
         return {
             "id": self.id, "label": self.label, "kind": self.kind,
             "profile": self.profile_id,
+            # 分层模型：机型 / 调试器 / 绑定三者分开暴露，前端不必再猜。
+            "machine": self.profile_id,
+            "debugger": dbg,
+            "binding": {
+                "machine": self.profile_id,
+                "debugger": dbg,
+                "kind": self.kind,
+                "rate": round(float(self.rate or 0), 1),
+                "signals": len(self.signals),
+            },
             "profile_name": str((self.profile or {}).get("name") or self.profile_id or ""),
             "arch": self.arch, "mcu": self.mcu,
             "chip": self.chip,
@@ -1595,15 +2018,22 @@ class SourceInstance:
             "launch": bool(self._launch_cfg()),
             "launch_owned": bool(self.launch_proc and self.launch_proc.poll() is None),
             "panel_url": self._panel_url(),
-            "panel_running": self._panel_running(),
+            "panel_running": self._panel_running(fresh=False),
             # attach 源的外部服务（TCL 桥）是否在线：调试器列表据此显示状态
-            "service_running": self._service_running(),
+            "service_running": self._service_running(fresh=False),
             "tcl": self._tcl_endpoint(),
             "rate": round(float(self.rate or 0), 1),
             "rate_actual": round(float(self.rate_actual or 0), 1),
             "busy_ms": round(float(self.busy_ms or 0), 2),
             "duty": round(float(self.duty or 0), 3),
             "error": self.error,
+            "recovering": self.recovering,
+            "suspect": str(getattr(self, "suspect", "")),
+            "filter_suspect": suspect_filter_enabled(self),
+            "last_bad": dict(getattr(self, "last_bad", {}) or {}),
+            "drops": int(getattr(self, "drops", 0)),
+            "recoveries": int(getattr(self, "recoveries", 0)),
+            "session": self.session,
             "last_t": (round(self.last_t, 1) if self.last_t is not None else None),
             "started_at_ms": self.started_at_ms,
             "signals": len(self.signals),
@@ -1613,7 +2043,102 @@ class SourceInstance:
             },
             "color": self.color,
             "connection": dict(self.connection),
+            "machine_params": {
+                str(k): dict(v) for k, v in (self.params_by_machine or {}).items()
+                if isinstance(v, dict)
+            },
         }
+
+
+# 静默腐坏的判据：OpenOCD 有时会“不报错但返回错位的字”（现场症状是
+# motor.rpm 突然变成 16777217 / 0x01000001 并持续几十秒）。这类值在日志里
+# 没有痕迹，只能按量级判断：
+#   - 信号声明了 valid_min/valid_max 就按它来；
+#   - 否则用“比该通道近期最大幅值还大 50 倍”且超过 1e6 的绝对下限；
+#     正常缓慢增长（计数器）不会被误伤，因为历史最大值同步在涨。
+SUSPECT_ABS_FLOOR = 1e6
+SUSPECT_RATIO = 50.0
+SUSPECT_HISTORY = 200
+SUSPECT_MIN_PEAK = 1e3      # 基线至少这么大才拿来比（0 基线不判）
+SUSPECT_FREEZE = 2          # 连续 3 次同一个原始值才认为“卡住”
+SUSPECT_ABS_HUGE = 1e7      # 没有基线时的绝对兜底（仅对真实调试器启用）
+
+
+class _SkipStore(Exception):
+    """本轮有坏读列：不写 pipeline（fusion 用 null 表达缺帧）。"""
+
+
+def suspect_filter_enabled(inst: "SourceInstance") -> bool:
+    """值级腐坏判据只对“真实调试器/烧录器”源启用。
+
+    这是给 CMSIS-DAP 这类探针的静默错位准备的（现场症状 motor.rpm=16777217）。
+    TCL 桥（CH906A）、仿真源的量纲完全不同（µV 就是上千万），套用统计判据只会
+    把正常读数判死，所以默认不启用；需要时可以在源上显式打开。
+    """
+    flag = getattr(inst, "filter_suspect", None)
+    if flag is not None:
+        return bool(flag)
+    try:
+        return bool(sources.kind_cls(inst.kind).needs_probe)
+    except Exception:
+        return False
+
+
+def suspect_value(inst: "SourceInstance", sig: "Signal", value: Any) -> str:
+    """返回非空字符串表示这个读数不可信（原因），空串表示正常。"""
+    if value is None:
+        return ""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return "非数值"
+    if not math.isfinite(v):
+        return "非有限值"
+    lo, hi = getattr(sig, "valid_min", None), getattr(sig, "valid_max", None)
+    if lo is not None and v < lo:
+        return "低于合法下限 %g" % lo
+    if hi is not None and v > hi:
+        return "高于合法上限 %g" % hi
+    hist = inst._recent_abs.get(sig.key)
+    if not hist or len(hist) < 3:
+        # 刚连上还没基线：先不判（几毫秒内做量级判断没有依据）
+        return ""
+    peak = max(hist) if hist else 0.0
+    if peak < SUSPECT_MIN_PEAK:
+        # 通道一直是 0/很小（比如电机停着）：没有可比基线，只能靠绝对量级兜底。
+        # 这类判据只对真实调试器启用，所以放下限是安全的。
+        if abs(v) >= SUSPECT_ABS_HUGE:
+            return "绝对值异常（%g，基线≈0）" % v
+        return ""
+    limit = max(SUSPECT_ABS_FLOOR, SUSPECT_RATIO * peak)
+    if abs(v) > limit:
+        return "量级异常（%g，近期峰值 %g）" % (v, peak)
+    return ""
+
+
+def note_raw(inst: "SourceInstance", sig: "Signal", value: Any) -> None:
+    """记录“这个通道连续读到同一个原始值多少次”（坏读的特征是卡住不动）。"""
+    last = inst._last_raw.get(sig.key)
+    if last is not None and last[0] == value:
+        inst._last_raw[sig.key] = (value, last[1] + 1)
+    else:
+        inst._last_raw[sig.key] = (value, 0)
+
+
+def remember_value(inst: "SourceInstance", sig: "Signal", value: Any) -> None:
+    if value is None:
+        return
+    try:
+        v = abs(float(value))
+    except (TypeError, ValueError):
+        return
+    if not math.isfinite(v):
+        return
+    hist = inst._recent_abs.get(sig.key)
+    if hist is None:
+        hist = deque(maxlen=SUSPECT_HISTORY)
+        inst._recent_abs[sig.key] = hist
+    hist.append(v)
 
 
 class SourceWorker(threading.Thread):
@@ -1638,17 +2163,86 @@ class SourceWorker(threading.Thread):
         self._wake.set()
 
     def _wait(self, seconds: float) -> None:
-        self._wake.wait(max(0.0, seconds))
-        self._wake.clear()
+        """睡到 deadline（可被 wake 提前打断）。
+
+        **绝对 deadline 排程 + 纯 Event.wait，不做末段自旋**。
+
+        为什么不自旋：CPython 里 `while time.monotonic() < deadline: pass`
+        每轮都会释放/重抢 GIL，多个源线程同时自旋会把 GIL 抢成瓶颈，
+        饿死 HTTP/SSE 线程——实测 4 个自旋线程下，SSE 侧一小段 Python
+        工作 p95 从 0.75ms 劣化到 26ms、最大 200ms，页面就变成“1 秒才
+        刷新一次”，看起来像丢包。
+
+        为什么不担心精度：调用方用绝对时间排程（`next_due = t0 + period`），
+        单轮 `Event.wait` 的 ~0.1ms 过冲不会累积。实测 300 轮 5ms 目标
+        实际 1.5001s = 200.0 Hz。
+
+        Windows 上仍需 `timeBeginPeriod(1)`（main 里已调）把定时器粒度
+        从 15.6ms 降到 1ms，否则 5ms 的等待会变成 15.6ms。
+        """
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            if self._stop_evt.is_set():
+                return
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                return
+            # 一次性等到 deadline；被 wake 唤醒时清标志后继续算剩余时间，
+            # 仍按同一个绝对 deadline，不会因为提前唤醒而少睡。
+            self._wake.wait(remain)
+            if self._wake.is_set():
+                self._wake.clear()
+                if self._stop_evt.is_set():
+                    return
+                return
 
     def run(self) -> None:
         inst = self.inst
         app = self.manager.app
         next_due = 0.0
+        failures = 0
+        attempts = 0
+        drop_times: List[float] = []
+        reopen = None
         while not self._stop_evt.is_set():
+            if reopen is not None:
+                if time.monotonic() < next_due:
+                    self._wait(min(0.2, next_due - time.monotonic()))
+                    continue
+                result = self.manager._try_source_recovery(self, reopen)
+                if result == "busy":
+                    self._wait(0.05)
+                    continue
+                if result == "cancelled":
+                    # 被手动断开/关闭/换机型取消：放弃这轮重连，线程继续待命
+                    # （再次连接会重开 worker，但关闭再启用时也能原地恢复）。
+                    reopen = None
+                    attempts = 0
+                    self._wait(0.2)
+                    continue
+                if result == "retry":
+                    attempts += 1
+                    next_due = time.monotonic() + min(30.0, 2.0 ** min(attempts, 5))
+                    continue
+                reopen = None
+                failures = 0
+                drop_times = []
+                next_due = 0.0
             if not inst.connected or inst.backend is None or not getattr(inst, "enabled", True):
                 self._wait(0.2)
                 continue
+            # 兜底：红字挂了很久、期间一次成功读都没有 → 不管错误类型都重建一次。
+            # （有些断连表现为普通 OcdError，靠“连续 3 次”永远等不到。）
+            with inst.lock:
+                stuck_since = getattr(inst, "_error_since", 0.0)
+                stuck = bool(inst.error) and stuck_since > 0.0
+            if (stuck and time.monotonic() - stuck_since >= 5.0
+                    and time.monotonic() - getattr(inst, "_last_rebuild", 0.0) >= 5.0):
+                reopen = self.manager._begin_source_recovery(self, inst.backend)
+                if reopen is not None:
+                    attempts += 1
+                    next_due = time.monotonic() + min(30.0, 2.0 ** min(attempts, 5))
+                    continue
             signals = list(inst.signals)
             if not signals:
                 self._wait(0.2)
@@ -1659,24 +2253,84 @@ class SourceWorker(threading.Thread):
                 continue
             t0 = time.monotonic()
             backend = inst.backend
+            check_values = suspect_filter_enabled(inst)
             try:
                 values = backend.read(list(signals))
                 if len(values) != len(signals):
                     raise RuntimeError("source %s read returned %d/%d" % (
                         inst.id, len(values), len(signals)))
+                # 值级检查：静默错位的字按“坏读”处理——留空、计丢点，
+                # 不把它当采样点画出来/录进去。
+                suspects = []
+                stuck_corrupt = False
+                cleaned = list(values)
+                if check_values:
+                    for i, sig in enumerate(signals):
+                        note_raw(inst, sig, cleaned[i])
+                    for i, sig in enumerate(signals):
+                        reason = suspect_value(inst, sig, cleaned[i])
+                        if reason:
+                            suspects.append((sig, cleaned[i], reason))
+                            cleaned[i] = None
+                    values = cleaned
+                if suspects:
+                    # 数据质量事件：这个点留空（历史/录制里不会有坏值），计 drops。
+                    # 但它本身不算“源错误”；只有连续 1 秒都这样，才认为探针
+                    # 卡在错乱状态并重建会话（手动断开重连能治好，说明有效）。
+                    sig, bad, reason = suspects[0]
+                    now = time.monotonic()
+                    with inst.lock:
+                        inst.drops = int(getattr(inst, "drops", 0)) + 1
+                        inst.suspect = "%s: %s" % (sig.name, reason)
+                        inst.last_bad = {"t": round(t0 - app.sampler.epoch, 1),
+                                         "signal": sig.name, "raw": bad,
+                                         "reason": reason}
+                        if not inst._suspect_since:
+                            inst._suspect_since = now
+                        # 负载引起的瞬时错位会连续出现很多次；只有持续 10 秒
+                        # 才认为探针真的卡住（否则重建反而制造更多断点）。
+                        stuck_corrupt = (now - inst._suspect_since >= 10.0
+                                         and now - getattr(inst, "_last_rebuild", 0.0) >= 30.0)
+                        log_at = getattr(inst, "_suspect_log_at", 0.0)
+                        if now - log_at >= 5.0:
+                            inst._suspect_log_at = now
+                            app.add_log("丢弃可疑读数: %s（%s）%s = %r：%s" % (
+                                inst.label, inst.id, sig.name, bad, reason))
+                if suspects and check_values and stuck_corrupt:
+                    # 读数连续 1 秒都不可信 = 探针卡在错乱状态；重建会话
+                    reopen = self.manager._begin_source_recovery(self, backend)
+                    if reopen is not None:
+                        attempts += 1
+                        next_due = time.monotonic() + min(30.0, 2.0 ** min(attempts, 5))
+                        continue
                 t_ms = (t0 - app.sampler.epoch) * 1000.0
                 with inst.lock:
-                    if backend is not inst.backend or not inst.connected:
+                    if (self._stop_evt.is_set() or backend is not inst.backend
+                            or not inst.connected or not inst.enabled):
                         continue
-                    inst.error = ""
+                    if (inst.error or inst.recovering) and not suspects:
+                        app.add_log("输入源采样已恢复: %s（%s）" % (inst.label, inst.id))
+                    if not suspects:
+                        inst._suspect_since = 0.0
+                        inst.error = ""
+                        inst._error_since = 0.0
+                        inst.recovering = False
+                        failures = attempts = 0
+                    inst.last_read_at = time.monotonic()
                     for sig, val in zip(signals, values):
+                        if val is not None:
+                            remember_value(inst, sig, val)
                         inst.last_values[sig.key] = val
                     inst._rate_n += 1
                     inst.last_t = t_ms
                     if inst.started_at_ms is None:
                         inst.started_at_ms = inst.last_t
                     if t0 - inst._rate_t0 >= 1.0:
-                        inst.rate_actual = inst._rate_n / (t0 - inst._rate_t0)
+                        measured = inst._rate_n / (t0 - inst._rate_t0)
+                        # EMA 平滑：1 秒窗口的原始值会在 19.x/20.x 间跳，
+                        # 速率表看起来“一顿一顿”；平滑后仍能跟上真实的降速
+                        inst.rate_actual = (measured if not inst.rate_actual
+                                            else inst.rate_actual * 0.6 + measured * 0.4)
                         inst._rate_t0 = t0
                         inst._rate_n = 0
                 store = getattr(app, "sample_store", None)
@@ -1685,22 +2339,57 @@ class SourceWorker(threading.Thread):
                         last_seq = store.latest_seq(inst.id)
                         seq = max(int(getattr(inst, "_block_seq", 0)), last_seq) + 1
                         inst._block_seq = seq
+                        if any(v is None for v in values):
+                            # 有列被判定为坏读：这一行不进 pipeline（保持对齐
+                            # 由 fusion 的 null 表达），避免 int(None) 报警刷屏
+                            raise _SkipStore()
                         store.append(SampleBlock(
                             device=inst.id, seq=seq, t0_ms=t_ms,
                             dt_us=int(1e6 / max(0.1, inst.rate)),
                             signals=[s.key for s in signals],
                             values=[[int(v)] for v in values]))
+                    except _SkipStore:
+                        pass
                     except Exception as exc:
                         app.add_log("SampleStore 追加失败: %s" % exc)
             except Exception as exc:
                 # 断开/切换源时在途 read 拿到的是 socket 已关闭或后端已被替换；
                 # 这是收尾，不是故障，不写 inst.error。
                 with inst.lock:
-                    if (backend is not inst.backend or not inst.connected
+                    if (self._stop_evt.is_set() or backend is not inst.backend
+                            or not inst.connected or not inst.enabled
                             or getattr(backend, "closed", False)):
                         continue
-                    inst.error = str(exc)
-                next_due = time.monotonic() + 0.4
+                    if not inst.error:
+                        app.add_log("输入源采样失败: %s（%s）: %s" % (inst.label, inst.id, exc))
+                    inst.error = str(exc) or type(exc).__name__
+                    inst._error_since = getattr(inst, "_error_since", 0.0) or time.monotonic()
+                    inst.last_values.clear()
+                    inst.last_read_at = None
+                    inst.rate_actual = inst.busy_ms = inst.duty = 0.0
+                    inst._rate_n = 0
+                    inst._rate_t0 = time.monotonic()
+                recoverable = isinstance(exc, (ocd.OcdTransportError, ocd.OcdReadIntegrityError))
+                if recoverable:
+                    failures += 1
+                    drop_times.append(time.monotonic())
+                    inst.drops = int(getattr(inst, "drops", 0)) + 1
+                else:
+                    failures = 0
+                # 10 秒内坏读 >=3 次也重建：间歇性错乱会把大部分点都污染掉，
+                # 只等“连续 3 次”往往永远等不到。
+                while drop_times and time.monotonic() - drop_times[0] > 10.0:
+                    drop_times.pop(0)
+                # 失败后短暂退避再试：按采样率收窄（3 个周期，20ms~0.4s）。
+                # 固定 0.4s 在 200Hz 下等于丢 80 个点，波形表现为“一顿一顿”。
+                next_due = time.monotonic() + min(0.4, max(0.02, 3.0 / max(0.1, inst.rate)))
+                if (failures >= 3 or len(drop_times) >= 3
+                        or isinstance(exc, ocd.OcdTransportError)) and (
+                        isinstance(exc, ocd.OcdTransportError)
+                        or time.monotonic() - getattr(inst, "_last_rebuild", 0.0) >= 5.0):
+                    reopen = self.manager._begin_source_recovery(self, backend)
+                    if reopen is not None:
+                        next_due = time.monotonic() + min(30.0, 2.0 ** min(attempts, 5))
                 continue
             elapsed = time.monotonic() - t0
             period = 1.0 / max(0.1, inst.rate)
@@ -1724,16 +2413,16 @@ class AggregateSource(Source):
             "kind": "multi",
             "connected": any(s.connected and s.backend is not None
                              for s in self.manager.sources.values()),
-            "sources": [s.status() for s in self.manager.sources.values()],
+            "sources": self.manager.app._sources_status(),
         }
 
     def _read_one(self, inst: SourceInstance, signals: Sequence[Signal]) -> List[Any]:
         with inst.lock:
             if inst.backend is None or not inst.connected:
-                return [inst.last_values.get(s.key) for s in signals]
+                return [None for _ in signals]
             now = time.monotonic()
             if now < inst.next_due:
-                return [inst.last_values.get(s.key) for s in signals]
+                return [None if inst.error else inst.last_values.get(s.key) for s in signals]
             t0 = time.monotonic()
             backend = inst.backend
             try:
@@ -1757,11 +2446,12 @@ class AggregateSource(Source):
                 # 或后端已被替换；这是收尾，不是故障，不写 inst.error。
                 if (backend is not inst.backend or not inst.connected
                         or getattr(backend, "closed", False)):
-                    return [inst.last_values.get(s.key) for s in signals]
-                inst.error = str(exc)
-                # 出错后稍微退避，避免把整条融合循环拖死；保留上次值
+                    return [None for _ in signals]
+                inst.error = str(exc) or type(exc).__name__
+                inst.last_values.clear()
+                inst.rate_actual = 0.0
                 inst.next_due = now + 0.4
-                return [inst.last_values.get(s.key) for s in signals]
+                return [None for _ in signals]
             elapsed = time.monotonic() - t0
             period = 1.0 / max(0.1, inst.rate)
             inst.busy_ms = (elapsed * 1000.0 if not inst.busy_ms
@@ -1785,8 +2475,12 @@ class AggregateSource(Source):
                 # P3：每源独立 worker 已经按自己的 rate 在后台读；融合层只做
                 # 非阻塞快照，慢源/挂起源不会再拖住别的源。
                 with inst.lock:
+                    # 保留正常低速源的零阶保持；读阻塞超过多个周期时不再伪造新点。
+                    fresh = (inst.enabled and inst.connected and not inst.error
+                             and inst.last_read_at is not None
+                             and time.monotonic() - inst.last_read_at <= max(1.5, 3.0 / inst.rate))
                     for sig in sigs:
-                        out[sig.key] = inst.last_values.get(sig.key)
+                        out[sig.key] = inst.last_values.get(sig.key) if fresh else None
                 continue
             # 兼容没有 worker 的调用（旧测试/单源直连）：保持原来的同步读
             vals = self._read_one(inst, sigs)
@@ -1822,7 +2516,522 @@ class SourceManager:
         self.fusion_rate = max(1.0, min(300.0, float(app.args.rate or 100.0)))
         self.aggregate = AggregateSource(self)
         self.workspace_path = WORKSPACE_PATH
+        # 调试器注册表（硬件探针 / TCL 端点）：与机型解耦的独立一层。
+        # 路径跟 workspace 同目录，测试用 isolate_runtime 换 workspace 时自动隔离。
+        self.debuggers: Dict[str, Dict[str, Any]] = {}
+        self.debuggers_loaded = False
+        # MCU 型号库（SVD/外设 JSON + OpenOCD target cfg）：机型只引用型号
+        self.mcus: Dict[str, Dict[str, Any]] = {}
+        self.mcus_loaded = False
+        # 只切视图时（目标机型没有绑定）记住要恢复到 App.profile/catalog 的机型
+        self._view_machine = ""
         self._loaded = False
+
+    # ---- MCU 型号库（SVD / 外设 JSON / OpenOCD cfg） ----
+    @property
+    def mcus_path(self) -> str:
+        return os.path.join(os.path.dirname(self.workspace_path), "mcus.json")
+
+    def _load_mcus(self) -> None:
+        if self.mcus_loaded:
+            return
+        self.mcus_loaded = True
+        try:
+            with open(self.mcus_path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            for item in (data.get("mcus") if isinstance(data, dict) else None) or []:
+                if isinstance(item, dict) and item.get("id"):
+                    self.mcus[str(item["id"])] = dict(item)
+        except Exception:
+            pass
+        # 从现有机型补齐：同一 MCU 型号只留一条（SVD/target 取第一个机型的）
+        try:
+            metas = profiles.list_profiles(self.app.profiles_root)
+        except Exception:
+            metas = []
+        before = len(self.mcus)
+        for meta in metas:
+            self._register_profile_mcu(meta, save=False)
+        if len(self.mcus) != before:
+            self._save_mcus()
+
+    def _register_profile_mcu(self, meta: Dict[str, Any],
+                              save: bool = True) -> str:
+        mcu = str((meta or {}).get("mcu") or "").strip()
+        if not mcu:
+            return ""
+        # 优先用机型记录的稳定型号 ID（改名不会丢关联）；老机型回退到型号字符串
+        mid = str((meta or {}).get("mcu_id") or "").strip() or mcu
+        src = (meta or {}).get("source") or {}
+        cur = self.mcus.get(mid)
+        if cur is None:
+            self.mcus[mid] = {
+                "id": mid, "mcu": mcu,
+                "arch": str(meta.get("arch") or "cw32"),
+                "target": str(meta.get("target") or ""),
+                "svd": str(src.get("svd") or ""),
+                "table": str(src.get("table") or ""),
+                "note": str(meta.get("note") or ""),
+            }
+            if save:
+                self._save_mcus()
+        return mid
+
+    def _save_mcus(self) -> None:
+        try:
+            os.makedirs(os.path.dirname(self.mcus_path), exist_ok=True)
+            payload = {"schema": 1, "mcus": list(self.mcus.values())}
+            tmp = self.mcus_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+                f.write("\n")
+            os.replace(tmp, self.mcus_path)
+        except Exception as exc:
+            try:
+                self.app.add_log("保存 MCU 型号库失败: %s" % exc)
+            except Exception:
+                pass
+
+    def mcus_payload(self) -> Dict[str, Any]:
+        self._load_mcus()
+        users: Dict[str, List[Dict[str, Any]]] = {}
+        try:
+            metas = profiles.list_profiles(self.app.profiles_root)
+        except Exception:
+            metas = []
+        for meta in metas:
+            # 先按稳定 mcu_id 归属；老机型没有 mcu_id 时回退到型号字符串
+            mid = str(meta.get("mcu_id") or "").strip()
+            if not mid:
+                mid = str(meta.get("mcu") or "").strip()
+            if not mid:
+                continue
+            self._register_profile_mcu(meta, save=False)
+            users.setdefault(mid, []).append({
+                "profile": meta.get("id"), "name": meta.get("name") or meta.get("id"),
+            })
+        out = []
+        for mid, item in self.mcus.items():
+            row = dict(item)
+            row["id"] = mid
+            row["used_by"] = users.get(mid, [])
+            out.append(row)
+        out.sort(key=lambda x: (not x["used_by"], x["id"]))
+        return {"ok": True, "mcus": out}
+
+    def _mcu_new_id(self, mcu: str) -> str:
+        import hashlib
+        import time as _time
+        slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(mcu or "mcu")).strip("._-")[:24] or "mcu"
+        digest = hashlib.sha1(
+            ("%s|%s" % (mcu, _time.time())).encode("utf-8")).hexdigest()[:6]
+        mid = "mcu:%s-%s" % (slug, digest)
+        n = 2
+        base = mid
+        while mid in self.mcus:
+            mid = "%s-%d" % (base, n)
+            n += 1
+        return mid
+
+    def save_mcu(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """新增/更新 MCU 型号。
+
+        ``id`` 是稳定主键（创建后不再变），``mcu`` 只是显示/型号名。
+        改名只更新显示名，并同步引用它的机型的 ``mcu`` 字段，**不会**动
+        机型的 AXF / SVD / target / 连接配置。
+        """
+        self._load_mcus()
+        payload = dict(payload or {})
+        old_id = str(payload.get("id") or "").strip()
+        old = self.mcus.get(old_id) if old_id else None
+        mcu = str(payload.get("mcu") or (old or {}).get("mcu") or "").strip()
+        if old is None and mcu:
+            # 没有 id 但同名型号已存在：按更新处理，避免建出重复型号
+            for k, v in self.mcus.items():
+                if str(v.get("mcu") or "").strip().lower() == mcu.lower():
+                    old, old_id = v, k
+                    break
+        if not mcu:
+            raise RuntimeError("请填写 MCU 型号")
+        # 新建才生成 ID；编辑永远沿用原 ID（否则改名会断开所有机型引用）
+        mid = old_id if old is not None else self._mcu_new_id(mcu)
+        old_mcu = str((old or {}).get("mcu") or "").strip()
+
+        def _clean(key: str) -> str:
+            return str(payload.get(key) or "").strip()
+
+        entry = {
+            "id": mid, "mcu": mcu,
+            "arch": _clean("arch") or (old or {}).get("arch") or "cw32",
+            "target": _clean("target") if "target" in payload
+                      else str((old or {}).get("target") or ""),
+            "svd": _clean("svd") if "svd" in payload
+                   else str((old or {}).get("svd") or ""),
+            "table": _clean("table") if "table" in payload
+                     else str((old or {}).get("table") or ""),
+            "note": _clean("note") if "note" in payload
+                    else str((old or {}).get("note") or ""),
+        }
+        if entry["svd"] and entry["table"]:
+            entry["table"] = ""
+        self.mcus[mid] = entry
+        # 改名：只同步引用该型号的机型显示名 + 补 mcu_id，不动它们别的配置
+        if old_mcu and old_mcu != mcu:
+            for meta in profiles.list_profiles(self.app.profiles_root):
+                same = (str(meta.get("mcu_id") or "") == mid
+                        or (not meta.get("mcu_id")
+                            and str(meta.get("mcu") or "") == old_mcu))
+                if not same:
+                    continue
+                meta["mcu"] = mcu
+                meta["mcu_id"] = mid
+                profiles.write_profile(meta, self.app.profiles_root)
+            self.app._invalidate_profiles_cache()
+            try:
+                self.app.add_log("MCU 型号改名: %s → %s（机型引用已同步）"
+                                 % (old_mcu, mcu))
+            except Exception:
+                pass
+        elif mcu:
+            # 未改名时也把引用补上稳定 ID（老数据迁移）
+            for meta in profiles.list_profiles(self.app.profiles_root):
+                if str(meta.get("mcu_id") or "") == mid:
+                    continue
+                if str(meta.get("mcu") or "") != mcu:
+                    continue
+                meta["mcu_id"] = mid
+                profiles.write_profile(meta, self.app.profiles_root)
+        self._save_mcus()
+        self.app.add_log("MCU 型号已保存: %s（%s）" % (mcu, mid))
+        return {"ok": True, "mcu": entry, "mcus": self.mcus_payload()["mcus"]}
+
+    def remove_mcu(self, mcu_id: str) -> Dict[str, Any]:
+        self._load_mcus()
+        mid = str(mcu_id or "")
+        if mid not in self.mcus:
+            raise RuntimeError("未知 MCU 型号: %s" % mid)
+        row = next((x for x in self.mcus_payload()["mcus"] if x["id"] == mid), None)
+        used = (row or {}).get("used_by") or []
+        if used:
+            raise RuntimeError("仍有机器在用该型号：%s" % ", ".join(
+                str(u.get("profile")) for u in used))
+        self.mcus.pop(mid, None)
+        self._save_mcus()
+        return {"ok": True, "mcus": self.mcus_payload()["mcus"]}
+
+    def apply_mcu(self, profile_id: str, mcu_id: str) -> Dict[str, Any]:
+        """把型号库里的 SVD/外设 JSON/target cfg 套到某个机型上。"""
+        self._load_mcus()
+        pid = str(profile_id or "").strip()
+        mid = str(mcu_id or "").strip()
+        meta = profiles.read_profile(pid, self.app.profiles_root) if pid else None
+        if meta is None:
+            raise RuntimeError("未知机型: %s" % (pid or "?"))
+        entry = self.mcus.get(mid)
+        if entry is None:
+            raise RuntimeError("未知 MCU 型号: %s" % (mid or "?"))
+        meta["mcu"] = entry.get("mcu") or mid
+        meta["mcu_id"] = mid
+        meta["arch"] = entry.get("arch") or meta.get("arch") or "cw32"
+        if entry.get("target"):
+            meta["target"] = entry["target"]
+        src = dict(meta.get("source") or {})
+        if entry.get("svd"):
+            src["svd"] = entry["svd"]
+            src["table"] = ""
+        elif entry.get("table"):
+            src["table"] = entry["table"]
+            src["svd"] = ""
+        meta["source"] = src
+        profiles.write_profile(meta, self.app.profiles_root)
+        # 重建符号表可能因为 AXF 暂时不存在（换了电脑/还没编译）失败：
+        # 型号属性已经写进 profile，返回 warning 而不是整体失败。
+        warning = ""
+        res: Dict[str, Any] = {}
+        try:
+            res = self.app.build_profile(pid)
+        except Exception as exc:
+            warning = str(exc)
+            self.app.add_log("套用 MCU 型号后重建符号失败（型号已保存）: %s" % exc)
+        # 绑定该机型的源同步新符号（不是当前激活机型时 build_profile 不刷新它们）
+        for inst in self.sources.values():
+            if str(inst.profile_id or "") == pid:
+                try:
+                    self._load_profile_for(inst)
+                except Exception:
+                    pass
+                inst.debugger_id = self._register_binding_debugger(inst)
+        self._apply_signals(self._flat_signals(), self._fusion_rate(), persist=True)
+        self._broadcast_sources()
+        self.app.add_log("机型 %s 已套用 MCU 型号: %s" % (pid, mid))
+        out = {"ok": True, "profile": profiles.summary(
+            profiles.read_profile(pid, self.app.profiles_root), self.app.profiles_root),
+            "mcus": self.mcus_payload()["mcus"], "catalog": res.get("catalog")}
+        if warning:
+            out["warning"] = warning
+        return out
+
+    # ---- 调试器注册表（L3） ----
+    @property
+    def debuggers_path(self) -> str:
+        return os.path.join(os.path.dirname(self.workspace_path), "debuggers.json")
+
+    def _load_debuggers(self) -> None:
+        if self.debuggers_loaded:
+            return
+        self.debuggers_loaded = True
+        try:
+            with open(self.debuggers_path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            items = data.get("debuggers") if isinstance(data, dict) else None
+            for item in items or []:
+                if isinstance(item, dict) and item.get("id"):
+                    self.debuggers[str(item["id"])] = dict(item)
+        except Exception:
+            pass
+        # 从现有绑定补齐（老 workspace 没有 debuggers.json 时自动迁移）
+        for inst in self.sources.values():
+            self._register_binding_debugger(inst)
+        # 清理历史脏数据：target 属于机型，不该留在调试器连接里；
+        # 「TCL 源」这类泛化名用绑定机型的名字替换。
+        generic = {"tcl 源", "tcl源", "tcl", "自定义源", "custom 源", "custom"}
+        changed = False
+        for did, item in list(self.debuggers.items()):
+            conn = item.get("connection")
+            if isinstance(conn, dict) and "target" in conn:
+                conn.pop("target", None)
+                changed = True
+            label = str(item.get("label") or "").strip()
+            if label.lower() in generic:
+                for inst in self.sources.values():
+                    if str(getattr(inst, "debugger_id", "") or "") != did:
+                        continue
+                    name = str((inst.profile or {}).get("name") or inst.profile_id or "").strip()
+                    if name:
+                        item["label"] = name + " · 桥"
+                        changed = True
+                        break
+        if changed:
+            self._save_debuggers()
+
+    def _save_debuggers(self) -> None:
+        try:
+            os.makedirs(os.path.dirname(self.debuggers_path), exist_ok=True)
+            payload = {"schema": 1, "debuggers": list(self.debuggers.values())}
+            tmp = self.debuggers_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+                f.write("\n")
+            os.replace(tmp, self.debuggers_path)
+        except Exception as exc:
+            try:
+                self.app.add_log("保存调试器注册表失败: %s" % exc)
+            except Exception:
+                pass
+
+    def _register_binding_debugger(self, inst: SourceInstance) -> str:
+        """把一条绑定的调试器登记进注册表（幂等），返回 debugger_id。"""
+        dbg_id = str(getattr(inst, "debugger_id", "") or "") or debugger_identity(
+            inst.kind, inst.connection, inst.id)
+        inst.debugger_id = dbg_id
+        cur = self.debuggers.get(dbg_id)
+        if cur is None:
+            self.debuggers[dbg_id] = {
+                "id": dbg_id,
+                "label": str(inst.label or inst.id),
+                "kind": str(inst.kind or "openocd"),
+                "connection": dict(inst.connection or {}),
+                "launch": dict(getattr(inst, "launch", {}) or {}),
+            }
+            self._save_debuggers()
+        return dbg_id
+
+    def debuggers_payload(self) -> Dict[str, Any]:
+        """注册表 + 每条调试器的绑定/在线状态（不阻塞：只查已连接状态）。"""
+        self._load_debuggers()
+        by_dbg: Dict[str, List[Dict[str, Any]]] = {}
+        for inst in self.sources.values():
+            did = self._register_binding_debugger(inst)
+            by_dbg.setdefault(did, []).append({
+                "source": inst.id,
+                "machine": inst.profile_id,
+                "machine_name": str((inst.profile or {}).get("name") or inst.profile_id or ""),
+                "connected": bool(inst.connected and inst.backend is not None),
+                "error": inst.error,
+                "session": inst.session,
+            })
+        out = []
+        for did, meta in self.debuggers.items():
+            bound = by_dbg.get(did, [])
+            item = dict(meta)
+            item["id"] = did
+            item["bound"] = bound
+            item["connected"] = any(b["connected"] for b in bound)
+            item["step"] = debugger_identity(meta.get("kind") or "openocd",
+                                             meta.get("connection") or {}, "")
+            out.append(item)
+        out.sort(key=lambda x: (not x["bound"], not x["connected"], x["label"]))
+        return {"ok": True, "debuggers": out}
+
+    def save_debugger(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """新增/更新一颗调试器（硬件探针或 IP/TCL 端点）。"""
+        self._load_debuggers()
+        payload = dict(payload or {})
+        kind = str(payload.get("kind") or "openocd").lower()
+        if kind not in SOURCE_KINDS:
+            raise RuntimeError("不支持的调试器类型: %s" % kind)
+        try:
+            conn = sources.kind_cls(kind).connection.normalize(
+                payload.get("connection") or {}, {})
+        except Exception as exc:
+            raise RuntimeError("调试器参数无效: %s" % exc)
+        old_id = str(payload.get("id") or "")
+        new_id = debugger_identity(kind, conn, "") or old_id
+        if old_id and old_id != new_id and old_id in self.debuggers:
+            # 身份变了（改 serial/端口）：迁移引用
+            self.debuggers.pop(old_id, None)
+            for inst in self.sources.values():
+                if str(getattr(inst, "debugger_id", "") or "") == old_id:
+                    inst.debugger_id = new_id
+        item = {
+            "id": new_id,
+            "label": str(payload.get("label") or (self.debuggers.get(new_id, {}) or {}).get("label")
+                         or kind),
+            "kind": kind,
+            "connection": conn,
+            "launch": dict(payload.get("launch") or {}),
+        }
+        self.debuggers[new_id] = item
+        # 引用它的绑定同步参数（已连接的先断开，下次连接生效）
+        touched = []
+        for inst in self.sources.values():
+            if str(getattr(inst, "debugger_id", "") or "") != new_id:
+                continue
+            changed = (str(inst.kind) != kind) or (dict(inst.connection or {}) != dict(conn))
+            if not changed:
+                continue
+            if inst.connected or getattr(inst, "recovering", False):
+                self.disconnect_source(inst.id, quiet=True)
+            inst.kind = kind
+            inst.connection = dict(conn)
+            inst.connect_sig = None
+            touched.append(inst.id)
+        self._save_debuggers()
+        self._save_workspace()
+        self._broadcast_sources()
+        if touched:
+            self.app.add_log("调试器参数已更新: %s（绑定 %s 下次连接生效）"
+                             % (new_id, ", ".join(touched)))
+        return {"ok": True, "debugger": item,
+                "debuggers": self.debuggers_payload()["debuggers"],
+                "touched_sources": touched}
+
+    def test_debugger(self, debugger_id: str) -> Dict[str, Any]:
+        """探测一颗调试器是否就绪（不建立采样、不占用探针）。"""
+        self._load_debuggers()
+        did = str(debugger_id or "")
+        meta = self.debuggers.get(did)
+        if meta is None:
+            raise RuntimeError("未知调试器: %s" % did)
+        kind = str(meta.get("kind") or "openocd")
+        conn = dict(meta.get("connection") or {})
+        if kind == "attach":
+            host = str(conn.get("host") or "127.0.0.1")
+            try:
+                port = int(conn.get("port") or 0)
+            except (TypeError, ValueError):
+                port = 0
+            ok = bool(port) and tcp_port_open(host, port, timeout=1.0, fresh=True)
+            return {"ok": True, "reachable": ok, "kind": kind,
+                    "endpoint": "%s:%s" % (host, port or "?")}
+        if kind == "sim":
+            return {"ok": True, "reachable": True, "kind": kind, "endpoint": "仿真"}
+        # openocd：看 USB 枚举里是否有匹配 serial
+        serial = str(conn.get("serial") or "").strip().lower()
+        try:
+            devs = usb_devices.enumerate_devices(include_all=False).get("supported") or []
+        except Exception:
+            devs = []
+        hit = [d for d in devs if not serial or
+               str(d.get("serial") or "").strip().lower() == serial]
+        return {"ok": True, "reachable": bool(hit), "kind": kind,
+                "endpoint": serial or "自动探针",
+                "devices": len(hit)}
+
+    def remove_debugger(self, debugger_id: str) -> Dict[str, Any]:
+        self._load_debuggers()
+        did = str(debugger_id or "")
+        if did not in self.debuggers:
+            raise RuntimeError("未知调试器: %s" % did)
+        bound = [inst.id for inst in self.sources.values()
+                 if str(getattr(inst, "debugger_id", "") or "") == did]
+        if bound:
+            raise RuntimeError("调试器仍被绑定：%s；请先解除机型绑定或删除对应源"
+                               % ", ".join(bound))
+        self.debuggers.pop(did, None)
+        self._save_debuggers()
+        return {"ok": True, "debuggers": self.debuggers_payload()["debuggers"]}
+
+    def bind_machine_to_debugger(self, machine_id: str,
+                                 debugger_id: str) -> Dict[str, Any]:
+        """机型绑定注册表里的调试器（机型不能直接配置调试器参数）。"""
+        self._load_debuggers()
+        pid = str(machine_id or "").strip()
+        did = str(debugger_id or "").strip()
+        meta = profiles.read_profile(pid, self.app.profiles_root) if pid else None
+        if meta is None:
+            raise RuntimeError("未知机型: %s" % (pid or "?"))
+        dbg = self.debuggers.get(did)
+        if dbg is None:
+            raise RuntimeError("未知调试器: %s" % (did or "?"))
+        # 这颗调试器已有的绑定：直接改绑到目标机型（一颗调试器可被多机型指定，
+        # 但同一机型只有一条绑定）
+        existing = next((x for x in self.sources.values()
+                         if str(getattr(x, "debugger_id", "") or "") == did
+                         and str(x.profile_id or "") == pid), None)
+        if existing is not None:
+            return {"ok": True, "reused": True, "source": existing.status(),
+                    "sources": [s.status() for s in self.sources.values()]}
+        conn = dict(dbg.get("connection") or {})
+        kind = str(dbg.get("kind") or "openocd")
+        # 机型唯一：目标机型已有绑定 → **就地改造成新调试器**（不留空壳源）
+        old = next((x for x in self.sources.values()
+                    if str(x.profile_id or "") == pid), None)
+        if old is not None:
+            if old.connected or getattr(old, "recovering", False):
+                self.disconnect_source(old.id, quiet=True)
+            old.kind = kind
+            old.connection = conn
+            old.launch = dict(dbg.get("launch") or {})
+            old.debugger_id = did
+            # 源的名字跟机型走，不能变成调试器的名字（否则“已选择”里
+            # 会出现 WCH-Link 这种不是机型的标题）
+            old.label = str(meta.get("name") or pid)
+            old.connect_sig = None
+            self._assign_profile(old, pid, meta)
+            self._apply_signals(self._flat_signals(), self._fusion_rate(), persist=True)
+            self._sync_app_primary()
+            self._broadcast_sources()
+            self.app.add_log("机型 %s 改绑调试器: %s（%s）" % (pid, old.label, did))
+            return {"ok": True, "reused": True, "source": old.status(),
+                    "sources": [s.status() for s in self.sources.values()]}
+        added = self.add_source({
+            "label": str(meta.get("name") or pid),
+            "kind": kind,
+            "profile": pid,
+            "rate": float(self.app.args.rate or 100.0),
+            "connection": conn,
+            "launch": dbg.get("launch") or {},
+        })
+        new_inst = self.sources.get(str(added["source"]["id"]))
+        if new_inst is not None:
+            new_inst.debugger_id = did
+            self._save_workspace()
+        self.app.add_log("机型 %s 绑定调试器: %s（%s）" % (pid, dbg.get("label") or did, did))
+        return {"ok": True, "reused": bool(added.get("reused")),
+                "source": added.get("source"),
+                "sources": [s.status() for s in self.sources.values()]}
+
 
     # ---- 初始化 / 迁移 ----
     def initialize(self) -> None:
@@ -1831,8 +3040,35 @@ class SourceManager:
                 self._migrate_legacy()
             if not self.primary_id or self.primary_id not in self.sources:
                 self.primary_id = next(iter(self.sources), "")
+            self._load_debuggers()
+            # 源的名字跟机型走：历史上“绑定调试器”把源名改成了调试器名
+            # （WCH-Link / H7Tool），会让“已选择”标题看起来不是机型。
+            try:
+                dbg_labels = {str(d.get("label") or "").strip()
+                              for d in self.debuggers.values()}
+                renamed = False
+                for _inst in self.sources.values():
+                    name = str((_inst.profile or {}).get("name")
+                               or _inst.profile_id or "").strip()
+                    raw_label = str(_inst.label or "").strip()
+                    if (name and raw_label in dbg_labels
+                            and " · " not in raw_label):
+                        _inst.label = name
+                        renamed = True
+                if renamed:
+                    self._save_workspace()
+            except Exception:
+                pass
+            self._load_mcus()
+            try:
+                self.prune_source_refs()
+            except Exception as exc:
+                self.app.add_log("启动清理失效源引用失败: %s" % exc)
             self._restore_active_machine()
             self._sync_app_primary()
+            # 上次停在一个“没有绑定调试器”的机型：恢复视图，但不要把
+            # 别的机型的绑定改嫁过来（多源时只切视图）。
+            self._apply_view_machine()
             self._apply_signals(self._flat_signals(), self._fusion_rate(),
                                 persist=False)
             self._save_workspace()
@@ -1878,12 +3114,42 @@ class SourceManager:
             if before != same.id:
                 app.add_log("恢复上次机型: %s（当前源 %s）" % (pid, same.id))
             return
+        if len(self.sources) > 1:
+            # 多源且目标机型没有绑定：只恢复“机型视图”，不抢占任何调试器。
+            self._view_machine = pid
+            app.add_log("恢复上次机型视图: %s（不改变现有绑定）" % pid)
+            return
         inst = primary
         if inst is None:
             return
         app.add_log("恢复上次机型: %s（应用到当前源 %s）" % (pid, inst.id))
         self._assign_profile(inst, pid, meta)
         self._sync_app_primary()
+
+    def _apply_view_machine(self) -> None:
+        """把“只切视图”的机型装到 App 的 profile/catalog 上（不动绑定）。"""
+        pid = str(getattr(self, "_view_machine", "") or "")
+        if not pid:
+            return
+        self._view_machine = ""
+        app = self.app
+        try:
+            meta = profiles.read_profile(pid, app.profiles_root)
+            cat = profiles.load_catalog(pid, app.profiles_root)
+        except Exception:
+            return
+        if meta is None:
+            return
+        app._apply_profile_meta(meta)
+        app.signals_path = profiles.signals_path(pid, app.profiles_root)
+        if cat is not None:
+            with app.catalog_lock:
+                app.catalog = cat
+        app.chip = None
+        try:
+            profiles.set_active(pid, app.profiles_root)
+        except Exception:
+            pass
 
     def _migrate_legacy(self) -> None:
         app = self.app
@@ -1902,8 +3168,34 @@ class SourceManager:
                 raw.append(_item)
         rate = float(saved.get("rate") or app.sampler.rate or app.args.rate or 100.0)
         label = str(meta.get("name") or pid or "默认输入源")
-        inst = SourceInstance("default", label, "openocd", pid, rate,
-                              color=_source_color(0))
+        # 源类型必须跟机型走：CH906A 是串口电池模拟器，只能走 TCL 桥（attach），
+        # 硬编码 openocd 会拿 DAP 探针去读 0x4000_0000 寄存器，永远读不到数据。
+        # 机型 profile 里配了 launch / 或 mcu 是桥类设备时按 attach 迁移。
+        kind = "openocd"
+        launch_cfg = meta.get("launch") if isinstance(meta.get("launch"), dict) else {}
+        core = str(meta.get("core") or "").lower()
+        if launch_cfg or core in ("sim", "bridge", "tcl"):
+            kind = "attach"
+        conn = {}
+        if kind == "attach":
+            lp = launch_cfg.get("cmd") if isinstance(launch_cfg.get("cmd"), list) else []
+            port = 0
+            for i, tok in enumerate(lp):
+                tok_port = ""
+                if str(tok) == "--tcl-port" and i + 1 < len(lp):
+                    tok_port = str(lp[i + 1])
+                elif str(tok).startswith("--tcl-port="):
+                    tok_port = str(tok).split("=", 1)[1]
+                # "--tcl-port {port}" 是模板占位（实际端口由服务分配），跳过
+                if tok_port and not tok_port.startswith("{"):
+                    try:
+                        port = int(tok_port)
+                    except (TypeError, ValueError):
+                        pass
+            # 没有显式端口就用 CH906A 桥的默认端口（6767），不要用 OpenOCD 的 6666
+            conn = {"host": "127.0.0.1", "port": port or 6767}
+        inst = SourceInstance("default", label, kind, pid, rate,
+                              connection=conn, color=_source_color(0))
         inst.service = self
         inst.profile = meta
         inst.catalog = catalog
@@ -1932,25 +3224,135 @@ class SourceManager:
             if not sid or sid in loaded:
                 continue
             kind = str(raw.get("kind") or "openocd").lower()
+            # schema 2 只有 profile；schema 3 写 machine（同义）。两者都读。
+            machine_id = str(raw.get("machine") or raw.get("profile") or "")
             inst = SourceInstance(
                 sid, str(raw.get("label") or sid), kind,
-                str(raw.get("profile") or ""),
+                machine_id,
                 float(raw.get("rate") or 100.0),
                 raw.get("connection") if isinstance(raw.get("connection"), dict) else {},
                 str(raw.get("color") or _source_color(i)),
             )
             inst.enabled = raw.get("enabled", True) is not False
+            if raw.get("filter_suspect") is not None:
+                inst.filter_suspect = bool(raw.get("filter_suspect"))
             inst.service = self
+            inst.debugger_id = str(raw.get("debugger") or "")
             inst.launch = raw.get("launch") if isinstance(raw.get("launch"), dict) else {}
+            inst.params_by_machine = {
+                str(k): dict(v) for k, v in (raw.get("params_by_machine") or {}).items()
+                if isinstance(v, dict)
+            } if isinstance(raw.get("params_by_machine"), dict) else {}
             inst.started_at_ms = (float(raw["started_at_ms"])
                                   if raw.get("started_at_ms") is not None else None)
             self._load_profile_for(inst)
             inst.signals = self._signals_with_source(
                 raw.get("signals") if isinstance(raw.get("signals"), list) else [],
                 inst)
+            self._heal_source_signals(inst)
             loaded[sid] = inst
         if not loaded:
             return False
+        # 数据自愈：**1 个机型只能有 1 条绑定**。同一机型出现多条绑定
+        # （历史上堆出来的重复）时合并成一条，保留“机型与通道一致”的那条。
+        # 注意：同一调试器（serial / TCL 端点）出现在多条绑定里是**合法**的
+        # （调试器可被多个机型指定），不做合并；连接时才保证只有一个采样。
+        seen_machine: Dict[str, SourceInstance] = {}
+
+        def _owned(x: SourceInstance) -> int:
+            names = {str(v.get("name") or v.get("id") or "")
+                     for v in (x.catalog or {}).get("variables") or []}
+            return sum(1 for sg in (x.signals or []) if str(sg.name) in names)
+
+        for sid in list(loaded):
+            inst = loaded[sid]
+            mid = str(inst.profile_id or "")
+            if not mid:
+                continue
+            keep = seen_machine.get(mid)
+            if keep is None:
+                seen_machine[mid] = inst
+                continue
+
+            def score(x: SourceInstance):
+                # “机型与通道一致”优先：全部通道都属于自己机型的绑定才是
+                # 正确归属；混着别的机型通道的（误绑）排后面。
+                sigs = x.signals or []
+                own = _owned(x)
+                all_own = bool(sigs) and own == len(sigs)
+                return (all_own, own, getattr(x, "enabled", True), len(sigs))
+
+            if score(inst) > score(keep):
+                keep, loser = inst, keep
+            else:
+                loser = inst
+            if len(loser.signals or []) > len(keep.signals or []):
+                names = {str(v.get("name") or v.get("id") or "")
+                         for v in (keep.catalog or {}).get("variables") or []}
+                moved = []
+                for sg in loser.signals:
+                    if names and str(sg.name) not in names:
+                        continue   # 不把别的机型的通道带进保留者
+                    d = sg.to_dict()
+                    d["source"] = keep.id
+                    d["key"] = keep.id + "::" + str(sg.id)
+                    try:
+                        moved.append(Signal(d))
+                    except Exception:
+                        continue
+                if moved:
+                    keep.signals = moved   # 别丢用户选的通道
+            # 调试器身份随保留者；机型参数并进 params_by_machine
+            for k, v in (getattr(loser, "params_by_machine", None) or {}).items():
+                if k != mid:
+                    keep.params_by_machine.setdefault(k, v)
+            del loaded[loser.id]
+            if str(data.get("primary") or "") == loser.id:
+                data["primary"] = keep.id
+            try:
+                self.app.add_log("合并机型 %s 的重复绑定（保留 %s，丢弃 %s）"
+                                 % (mid, keep.id, loser.id))
+            except Exception:
+                pass
+        # 数据自愈（2）：历史遗留的泛化「TCL 源」是误建的空壳绑定。
+        # 同一端点上已有具名绑定时丢弃泛化那条；只剩它自己时改名为“机型 · TCL”。
+        # 说明：一颗调试器被多个**具名**机型绑定是合法的（同时只允许一个采样），
+        # 这里只针对看不出归属的泛化标签。
+        generic_labels = {"tcl 源", "tcl源", "tcl", "自定义源", "custom 源", "custom"}
+        by_endpoint: Dict[Tuple[str, int], List[SourceInstance]] = {}
+        for inst in loaded.values():
+            if str(inst.kind or "") != "attach":
+                continue
+            conn = inst.connection or {}
+            try:
+                port = int(conn.get("port") or 0)
+            except (TypeError, ValueError):
+                port = 0
+            if not port:
+                continue
+            by_endpoint.setdefault(
+                (str(conn.get("host") or "127.0.0.1"), port), []).append(inst)
+        for key, group in by_endpoint.items():
+            named = [x for x in group
+                     if str(x.label or "").strip().lower() not in generic_labels]
+            generic = [x for x in group if x not in named]
+            if named:
+                for inst in generic:
+                    loaded.pop(inst.id, None)
+                    if str(data.get("primary") or "") == inst.id:
+                        data["primary"] = named[0].id
+                    try:
+                        self.app.add_log("移除泛化调试器绑定: %s（%s:%d，保留 %s）"
+                                         % (inst.label or inst.id, key[0], key[1],
+                                            named[0].label or named[0].id))
+                    except Exception:
+                        pass
+            else:
+                for inst in generic:
+                    name = str((inst.profile or {}).get("name")
+                               or inst.profile_id or "").strip()
+                    if name:
+                        inst.label = "%s · TCL" % name
         self.sources = loaded
         self.primary_id = str(data.get("primary") or next(iter(loaded), ""))
         try:
@@ -1983,6 +3385,9 @@ class SourceManager:
             except Exception as exc:
                 inst.error = "加载符号表失败: %s" % exc
                 inst.catalog = {}
+            # 工作区里的 connection 可能是上一个机型的 target/iface；按当前机型
+            # 的存档/默认值校正一次（不改 serial/openocd/tcl_port）。
+            self._apply_machine_params(inst, "", inst.profile_id, meta, initial=True)
         elif inst.profile_id == "" and inst.kind in ("sim", "attach", "stream"):
             # 没有 profile 的源允许为空 catalog，由 signals 或动态通道补充
             inst.catalog = inst.catalog or {}
@@ -2019,12 +3424,19 @@ class SourceManager:
             out.append(sig)
         return out
 
-    def _default_signals(self, inst: SourceInstance) -> List[Signal]:
+    def _default_signals(self, inst: SourceInstance,
+                         fallback: bool = True) -> List[Signal]:
+        """机型的默认信号（只取 catalog.defaults，不自动抓“前 4 个变量”）。
+
+        ``fallback=True`` 时保留旧兼容：defaults 为空就取符号表前 4 个。
+        新建/绑定机型时应传 ``fallback=False``——用户选哪些通道属于机型
+        ``config.json``，不能在“新增机型/新增源”时凭空出现一批信号。
+        """
         cat = inst.catalog or {}
         variables = {str(v.get("name") or v.get("id") or ""): v
                      for v in (cat.get("variables") or [])}
         defaults = list(cat.get("defaults") or [])
-        if not defaults:
+        if not defaults and fallback:
             defaults = [str(v.get("name") or v.get("id") or "")
                         for v in (cat.get("variables") or [])[:4]]
         items = []
@@ -2038,12 +3450,178 @@ class SourceManager:
             items.append(d)
         return self._signals_with_source(items, inst)
 
+    def _has_user_channels(self, inst: SourceInstance) -> bool:
+        """这条绑定是否有“用户选择”的通道（而不是新建时的 profile.defaults）。"""
+        if not inst.signals:
+            return False
+        chosen = {str(s.name or s.id or "") for s in inst.signals}
+        saved = self._signals_from_machine_config(inst)
+        if saved and {str(s.name or s.id or "") for s in saved} & chosen:
+            return True
+        defaults = {str(s.name or s.id or "")
+                    for s in self._default_signals(inst, fallback=False)}
+        return bool(chosen - defaults)
+
+    def _heal_source_signals(self, inst: SourceInstance) -> int:
+        """丢掉源里“不属于该机型符号表”的陈旧通道。
+
+        历史 bug（``_default_signals`` 前 4 个兜底）会把测试固件的
+        ``m_TempertureCof.nCofA / DebugT1`` 之类写进 CH906A 的绑定；这些
+        地址在 CH906A 的 SFR 范围外，读出来全是垃圾，还会一直显示在
+        “已选择”里。按机型的变量/寄存器名过滤，必要时按机型 config 恢复。
+        """
+        catalog = inst.catalog or {}
+        variables = catalog.get("variables") or []
+        if not variables:
+            return 0
+        names = set()
+        for v in variables:
+            n = str(v.get("name") or v.get("id") or "")
+            if n:
+                names.add(n)
+        for p in catalog.get("peripherals") or []:
+            for r in (p.get("regs") or []):
+                n = str(r.get("name") or "")
+                if n:
+                    names.add("%s.%s" % (p.get("name") or "", n))
+                for b in (r.get("bits") or []):
+                    bn = str(b.get("name") or "")
+                    if bn:
+                        names.add("%s.%s.%s" % (p.get("name") or "", n, bn))
+        if not names:
+            return 0
+        keep = [s for s in (inst.signals or []) if str(s.name or "") in names]
+        dropped = [s for s in (inst.signals or []) if str(s.name or "") not in names]
+        if not dropped:
+            return 0
+        if not keep:
+            keep = self._signals_from_machine_config(inst)
+        inst.signals = keep
+        try:
+            self.app.add_log("清理源 %s 的失效通道 %d 个（不属于机型 %s 的符号表）"
+                             % (inst.id, len(dropped), inst.profile_id or "?"))
+        except Exception:
+            pass
+        return len(dropped)
+
+    def _signals_from_machine_config(self, inst: SourceInstance) -> List[Signal]:
+        """从 ``profiles/<机型>/config.json`` 读“这个机型选过哪些通道”。
+
+        通道选择是机型资产，不是源创建时的临时默认值：同一机型换一颗调试器、
+        或在另一个页面重新建源，都应该恢复这套选择。
+        """
+        pid = str(inst.profile_id or "")
+        if not pid:
+            return []
+        try:
+            saved = profiles.read_config(pid, self.app.profiles_root)
+        except Exception:
+            return []
+        cfg = saved.get("config") if isinstance(saved.get("config"), dict) else {}
+        if not isinstance(cfg, dict):
+            return []
+        rows = cfg.get("rows") if isinstance(cfg.get("rows"), list) else cfg.get("signals")
+        if not isinstance(rows, list):
+            return []
+        variables = {
+            str(v.get("name") or v.get("id") or ""): v
+            for v in ((inst.catalog or {}).get("variables") or [])
+            if v.get("name") or v.get("id")
+        }
+        # 只认“绑定该机型的源”的行：config.json 里混进来的别的源行不能
+        # 在新建源时又被恢复出来（现场表现为新增 LKS32-FOC 源却带 N32G003 变量）。
+        allowed_sources = {inst.id}
+        for other in self.sources.values():
+            if str(other.profile_id or "") == pid:
+                allowed_sources.add(other.id)
+        items: List[Dict[str, Any]] = []
+        seen = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            local = str(row.get("localId") or row.get("name") or row.get("id") or "")
+            raw_key = str(row.get("key") or row.get("id") or "")
+            row_sid = str(row.get("source") or "")
+            if not row_sid and "::" in raw_key:
+                row_sid = raw_key.split("::", 1)[0]
+            if (row_sid and row_sid not in ("default",)
+                    and row_sid in self.sources
+                    and row_sid not in allowed_sources):
+                # 只拦“明确属于别的机型”的行；已删除源的旧 id 仍按本机型配置恢复
+                continue
+            if "::" in local:
+                local = local.split("::", 1)[1]
+            if not local or local in seen:
+                continue
+            var = variables.get(local)
+            if var is None:
+                continue
+            # 只取参与实时读的行：表/波/支撑；写-only 不进采样列
+            if (row.get("table") is False and row.get("plot") is False
+                    and not row.get("support")
+                    and str(row.get("role") or "") not in ("support",)):
+                continue
+            merged = dict(var)
+            for key in ("color", "scale", "offset", "unit", "step", "axis",
+                        "valid_min", "valid_max", "type", "float", "bit"):
+                if key in row and row[key] is not None:
+                    merged[key] = row[key]
+            merged["id"] = local
+            merged["name"] = local
+            seen.add(local)
+            items.append(merged)
+            if len(items) >= 64:
+                break
+        return self._signals_with_source(items, inst)
+
     # ---- 查询 ----
     def get(self, source_id: str) -> Optional[SourceInstance]:
         return self.sources.get(str(source_id or ""))
 
     def primary(self) -> Optional[SourceInstance]:
         return self.sources.get(self.primary_id) or next(iter(self.sources.values()), None)
+
+    def source_for_machine(self, machine_id: str) -> Optional[SourceInstance]:
+        """返回绑定该机型的源（优先已连接的）。
+
+        分层模型里“机型 ↔ 调试器”是绑定关系；切机型时先找它自己已经绑定的
+        调试器，而不是把当前主源改嫁过去——否则 B 机型的源会永远闲着。
+        """
+        pid = str(machine_id or "")
+        if not pid:
+            return None
+        matches = [inst for inst in self.sources.values()
+                   if str(inst.profile_id or "") == pid]
+        if not matches:
+            return None
+        return next((x for x in matches if x.connected and x.backend is not None),
+                    matches[0])
+
+    def pick_source_for_machine(self, machine_id: str) -> Tuple[Optional[SourceInstance], bool]:
+        """为“切到某机型视图”挑一个绑定。
+
+        返回 ``(inst, auto_bound)``：
+
+        - 机型已有绑定 → 直接用（``auto_bound=False``）；
+        - 否则优先挑**空闲调试器**（没有机型）建立新绑定；
+        - 没有空闲调试器时，把“当前调试器”绑到目标机型（用户显式切机型 =
+          显式建立联系），只改这一个绑定，不碰其它机型的绑定；
+        - 一个源都没有时才返回 ``(None, False)``（只切视图）。
+        """
+        direct = self.source_for_machine(machine_id)
+        if direct is not None:
+            return direct, False
+        sources = list(self.sources.values())
+        if not sources:
+            return None, False
+        idle = [s for s in sources if not str(s.profile_id or "")]
+        if idle:
+            return (next((x for x in idle if x.connected and x.backend is not None),
+                         idle[0]), True)
+        primary = self.primary()
+        if primary is not None:
+            return primary, True
+        return sources[0], True
 
     def _flat_signals(self) -> List[Signal]:
         out: List[Signal] = []
@@ -2168,6 +3746,18 @@ class SourceManager:
         raw = payload.get("signals")
         if not isinstance(raw, list):
             raw = []
+        # 空采样集保护：新开一个空白页面 / 旧 localStorage / “只看不选”的客户端
+        # 不应该把后台正在采的通道清空。以前 signals:[] 会清空所有源，页面一刷新
+        # 就可能“采集丢失”。要显式清空必须带 allow_empty:true（API/测试用）。
+        if not raw and not payload.get("allow_empty"):
+            if any(inst.signals for inst in self.sources.values()):
+                return {
+                    "ok": True, "unchanged": True, "empty_ignored": True,
+                    "attach": bool(payload.get("attach")),
+                    "signals": [s.to_dict() for s in self._flat_signals()],
+                    "sources": [s.status() for s in self.sources.values()],
+                    "fusion_rate": self.fusion_rate,
+                }
         source_cfg = payload.get("sources")
         if isinstance(source_cfg, list):
             for item in source_cfg:
@@ -2285,20 +3875,89 @@ class SourceManager:
         kind = str(payload.get("kind") or "openocd").lower()
         if kind not in SOURCE_KINDS:
             raise RuntimeError("不支持的信源类型: %s" % kind)
-        # 一颗调试器只归一个源：建源时就拒绝配置层面的重复占用
         kind_cls = sources.kind_cls(kind)
-        if kind_cls.needs_probe:
-            raw_conn = payload.get("connection") if isinstance(payload.get("connection"), dict) else {}
-            serial = str(raw_conn.get("serial") or payload.get("serial") or "").strip()
-            if serial:
+        raw_conn = payload.get("connection") if isinstance(payload.get("connection"), dict) else {}
+        machine_id = str(payload.get("profile") or payload.get("profile_id") or "")
+
+        # ---- 绑定规则（docs/architecture-layers.md）----
+        # 1 个机型只能绑定 1 个调试器：机型已有绑定时直接复用那条绑定；
+        #   给了新的探针/端点身份 = 把该机型改指到新调试器（旧引用释放）。
+        # 1 个调试器可以被多个机型指定：同一 serial / TCL 端点允许多条绑定
+        #   （各属不同机型）；连接时由 _check_probe_exclusive 保证
+        #   “同时只有 1 个采样运行”。
+        # 未指定机型的“空闲调试器入口”：同一调试器身份只留一条
+        if not machine_id and not payload.get("force_new"):
+            ident_keys = ("serial", "host", "port")
+            has_ident = any(str(raw_conn.get(k) or "").strip() for k in ident_keys)
+            if has_ident:
                 for other in self.sources.values():
-                    if not sources.kind_cls(other.kind).needs_probe:
+                    if str(other.profile_id or "") or str(other.kind or "") != kind:
                         continue
-                    used = str((other.connection or {}).get("serial") or "").strip()
-                    if used and used.lower() == serial.lower():
-                        raise RuntimeError(
-                            "调试器 %s 已绑定输入源「%s」；一颗调试器只能连接一个设备"
-                            % (serial, other.label))
+                    oconn = other.connection or {}
+                    if kind == "attach":
+                        try:
+                            same = (str(oconn.get("host") or "127.0.0.1")
+                                    == str(raw_conn.get("host") or "127.0.0.1")
+                                    and int(oconn.get("port") or 0)
+                                    == int(raw_conn.get("port") or 0))
+                        except (TypeError, ValueError):
+                            same = False
+                    else:
+                        same = bool(str(oconn.get("serial") or "").strip()
+                                    and str(oconn.get("serial") or "").strip().lower()
+                                    == str(raw_conn.get("serial") or "").strip().lower())
+                    if not same:
+                        continue
+                    other.label = label or other.label
+                    try:
+                        other.rate = max(0.1, min(300.0, float(
+                            payload.get("rate") or other.rate)))
+                    except (TypeError, ValueError):
+                        pass
+                    self.app.add_log("复用空闲调试器绑定: %s（%s）"
+                                     % (other.label, other.id))
+                    self._save_workspace()
+                    self._broadcast_sources()
+                    return {"ok": True, "reused": True, "source": other.status(),
+                            "sources": [x.status() for x in self.sources.values()],
+                            "workspace": self._workspace_summary()}
+        if machine_id and not payload.get("force_new"):
+            for other in self.sources.values():
+                if str(other.profile_id or "") != machine_id:
+                    continue
+                if str(other.kind or "") != kind:
+                    continue
+                # 已有绑定：更新显示名/速率；给了新调试器身份就改指过去
+                other.label = label or other.label
+                try:
+                    other.rate = max(0.1, min(300.0, float(
+                        payload.get("rate") or other.rate)))
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    new_conn = kind_cls.connection.normalize(raw_conn, other.connection)
+                except Exception:
+                    new_conn = dict(other.connection)
+                    new_conn.update(raw_conn)
+                identity_keys = ("serial", "host", "port")
+                has_identity = any(str(raw_conn.get(k) or "").strip()
+                                   for k in identity_keys)
+                if has_identity and new_conn != other.connection:
+                    if other.connected:
+                        self.disconnect_source(other.id, quiet=True)
+                    other.connection = new_conn
+                    other.connect_sig = None
+                    other.params_by_machine.setdefault(machine_id, {})
+                    for k in ("target", "iface"):
+                        if k in new_conn:
+                            other.params_by_machine[machine_id][k] = new_conn[k]
+                self.app.add_log("机型 %s 已有绑定，复用: %s（%s）"
+                                 % (machine_id, other.label, other.id))
+                self._save_workspace()
+                self._broadcast_sources()
+                return {"ok": True, "reused": True, "source": other.status(),
+                        "sources": [x.status() for x in self.sources.values()],
+                        "workspace": self._workspace_summary()}
         base = _source_slug(payload.get("id") or label or kind, kind)
         sid = base
         n = 2
@@ -2316,6 +3975,7 @@ class SourceManager:
         self._load_profile_for(inst)
         if isinstance(payload.get("launch"), dict):
             inst.launch = dict(payload["launch"])
+        self._register_binding_debugger(inst)
         custom = payload.get("signals")
         if isinstance(custom, list) and custom:
             inst.signals = self._signals_with_source(custom, inst)
@@ -2336,7 +3996,15 @@ class SourceManager:
                     inst.catalog = p.catalog
                     inst.arch = p.arch
                     inst.mcu = p.mcu
-            inst.signals = self._default_signals(inst)
+            # 通道选择属于机型（profiles/<ID>/config.json）：新源先恢复这套选择；
+            # 没有存档时只用 profile.defaults，不再自动抓“符号表前 4 个变量”。
+            saved = self._signals_from_machine_config(inst)
+            if saved:
+                inst.signals = saved
+            elif kind == "sim":
+                inst.signals = self._default_signals(inst)
+            else:
+                inst.signals = self._default_signals(inst, fallback=False)
         if not inst.color:
             inst.color = _source_color(len(self.sources))
         self.sources[sid] = inst
@@ -2361,20 +4029,224 @@ class SourceManager:
             worker = getattr(inst, "worker", None)
             if worker is not None:
                 worker.wake()
-        if isinstance(payload.get("connection"), dict):
-            inst.connection.update(payload["connection"])
-        if payload.get("color"):
-            inst.color = str(payload["color"])
-        if isinstance(payload.get("launch"), dict):
-            inst.launch = dict(payload["launch"])
+        with inst.lifecycle:
+            if inst.recovering and (isinstance(payload.get("connection"), dict)
+                                    or isinstance(payload.get("launch"), dict)
+                                    or (payload.get("enabled") is not None and not payload["enabled"])):
+                self._disconnect_instance_locked(inst)
+            if isinstance(payload.get("connection"), dict):
+                try:
+                    kind = sources.kind_cls(inst.kind)
+                    new_conn = kind.connection.normalize(
+                        payload["connection"], inst.connection)
+                except Exception:
+                    new_conn = dict(inst.connection)
+                    new_conn.update(payload["connection"])
+                inst.connection = new_conn
+                if inst.profile_id:
+                    for key in self.MACHINE_PARAM_KEYS:
+                        if key in payload["connection"] and key in new_conn:
+                            inst.params_by_machine.setdefault(
+                                inst.profile_id, {})[key] = new_conn.get(key, "")
+            if payload.get("color"):
+                inst.color = str(payload["color"])
+            if isinstance(payload.get("launch"), dict):
+                inst.launch = dict(payload["launch"])
+            if payload.get("filter_suspect") is not None:
+                inst.filter_suspect = bool(payload.get("filter_suspect"))
+            if payload.get("enabled") is not None:
+                with inst.lock:
+                    inst.enabled = bool(payload.get("enabled"))
+                    if not inst.enabled:
+                        inst.last_values.clear()
+                        inst.last_read_at = None
         if payload.get("enabled") is not None:
-            inst.enabled = bool(payload.get("enabled"))
             # 关闭的源立刻停止采样；历史仍可回看，重新打开后从当前时刻续。
             self._apply_signals(self._flat_signals(), self._fusion_rate(), persist=False)
         self._save_workspace()
         self.app.sync_pipeline_from_runtime()
         self._broadcast_sources()
         return {"ok": True, "source": inst.status(),
+                "sources": [s.status() for s in self.sources.values()]}
+
+    # ---- 机型 ↔ 调试器 绑定（分层模型里显式的“联系”层） ----
+    def find_debugger_source(self, kind: str,
+                             connection: Optional[Dict[str, Any]],
+                             exclude: str = "") -> Optional[SourceInstance]:
+        """按调试器身份找已有绑定（同 serial / 同 TCL 端点）。"""
+        want = debugger_identity(kind, connection, "")
+        for inst in self.sources.values():
+            if exclude and inst.id == exclude:
+                continue
+            if debugger_identity(inst.kind, inst.connection, inst.id) == want:
+                return inst
+        return None
+
+    def bind_machine(self, machine_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """把机型绑定到一颗调试器（已有源或新建源），不重建页面/不重连。
+
+        payload:
+          {source: "<sid>"}                      # 复用已有绑定（只换机型）
+          {kind, connection, label, rate}        # 按调试器身份找/建绑定
+        """
+        pid = str(machine_id or "").strip()
+        meta = profiles.read_profile(pid, self.app.profiles_root) if pid else None
+        if meta is None:
+            raise RuntimeError("未知机型: %s" % (pid or "?"))
+        sid = str(payload.get("source") or payload.get("id") or "")
+        inst: Optional[SourceInstance] = None
+        created = False
+        if sid:
+            inst = self.sources.get(sid)
+            if inst is None:
+                raise RuntimeError("未知输入源: %s" % sid)
+        else:
+            kind = str(payload.get("kind") or "openocd").lower()
+            if kind not in SOURCE_KINDS:
+                raise RuntimeError("不支持的信源类型: %s" % kind)
+            raw_conn = payload.get("connection") if isinstance(payload.get("connection"), dict) else {}
+            conn = sources.kind_cls(kind).connection.normalize(raw_conn, {})
+            inst = self.find_debugger_source(kind, conn)
+            if inst is None:
+                res = self.add_source({
+                    "label": payload.get("label") or meta.get("name") or pid,
+                    "kind": kind, "profile": pid, "connection": conn,
+                    "rate": payload.get("rate") or self.app.args.rate,
+                })
+                inst = self.sources.get(str(res["source"]["id"]))
+                created = True
+        if inst is None:
+            raise RuntimeError("绑定失败：没有可用的调试器")
+        with inst.lifecycle:
+            self._assign_profile(inst, pid, meta)
+        self.primary_id = inst.id
+        self._sync_app_primary()
+        self._apply_signals(self._flat_signals(), self._fusion_rate(), persist=True)
+        self.app.sync_pipeline_from_runtime()
+        self._broadcast_sources()
+        self.app.add_log("机型绑定调试器: %s ↔ %s（%s）" % (
+            pid, inst.label, inst.id))
+        return {"ok": True, "created": created, "source": inst.status(),
+                "sources": [s.status() for s in self.sources.values()],
+                "profiles": self.app.profiles_payload()}
+
+    def unbind_machine(self, machine_id: str,
+                       source_id: str = "") -> Dict[str, Any]:
+        """解除机型与调试器的绑定：调试器保留、可再绑别的机型。
+
+        与 ``remove_source`` 不同：这里不删调试器、不关进程，只把机型/符号/采样集
+        从绑定上摘掉。要彻底删掉调试器用 ``DELETE /api/sources/<id>``。
+        """
+        pid = str(machine_id or "").strip()
+        sid = str(source_id or "").strip()
+        targets = [inst for inst in self.sources.values()
+                   if str(inst.profile_id or "") == pid and (not sid or inst.id == sid)]
+        if not targets:
+            raise RuntimeError("机型 %s 没有绑定可解除" % (pid or "?"))
+        for inst in targets:
+            with inst.lifecycle:
+                inst.profile_id = ""
+                inst.profile = {}
+                inst.catalog = {}
+                inst.mcu = ""
+                inst.signals = []
+                inst.error = ""
+            if self.primary_id == inst.id:
+                self.primary_id = next(
+                    (x.id for x in self.sources.values() if x is not inst), "")
+        self._sync_app_primary()
+        self._apply_signals(self._flat_signals(), self._fusion_rate(), persist=True)
+        self.app.sync_pipeline_from_runtime()
+        self._broadcast_sources()
+        self.app.add_log("解除机型绑定: %s（%s）" % (
+            pid, ", ".join(x.id for x in targets)))
+        return {"ok": True, "unbound": [x.id for x in targets],
+                "sources": [s.status() for s in self.sources.values()]}
+
+    def service_control(self, source_id: str,
+                         payload: Dict[str, Any]) -> Dict[str, Any]:
+        """手动启动/停止该绑定的桥服务（如 CH906A 的 TCL 桥 + 面板）。
+
+        ``action="start"``：按 launch 配置拉起子进程，``own="boot"`` ——
+        断开采样源**不**停服务（面板常驻语义，与开机自启一致）；
+        ``action="stop"``：强制停止（含 boot 级进程）。
+        端口已被外部进程占用时，start 只“接入”不接管，stop 不动外部进程。
+        """
+        inst = self.sources.get(str(source_id or ""))
+        if inst is None:
+            raise RuntimeError("未知输入源: %s" % source_id)
+        cfg = inst._launch_cfg()
+        if not cfg:
+            raise RuntimeError("该绑定没有配置服务（launch）；"
+                               "在机型 profile.json 里加 launch 才能在这里开关")
+        action = str(payload.get("action") or "").strip().lower()
+        host = str((inst.connection or {}).get("host") or "127.0.0.1")
+        try:
+            port = int((inst.connection or {}).get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if action == "start":
+            self._ensure_launch(inst, host, port, own="boot")
+            self.app.add_log("手动启动服务: %s（%s）" % (inst.label, inst.id))
+        elif action == "stop":
+            self._stop_launch(inst, force=True)
+            self.app.add_log("手动停止服务: %s（%s）" % (inst.label, inst.id))
+        else:
+            raise RuntimeError("action 必须是 start 或 stop")
+        self._broadcast_sources()
+        return {"ok": True, "action": action, "source": inst.status(),
+                "sources": [s.status() for s in self.sources.values()]}
+
+    def apply_debug_params(self, source_id: str,
+                           payload: Dict[str, Any]) -> Dict[str, Any]:
+        """只改调试参数（探针/端点/launch/速率），不动机型符号。
+
+        传输参数变了且源正在连接：默认重连一次让参数生效；``reconnect:false``
+        时只落盘并返回 ``reconnect_required``，由页面显示“待重连”。
+        """
+        inst = self.sources.get(str(source_id or ""))
+        if inst is None:
+            raise RuntimeError("未知输入源: %s" % source_id)
+        kind = sources.kind_cls(inst.kind)
+        changed = False
+        with inst.lifecycle:
+            if isinstance(payload.get("connection"), dict):
+                new_conn = kind.connection.normalize(payload["connection"], inst.connection)
+                changed = new_conn != inst.connection
+                inst.connection = new_conn
+                # 用户在“当前源连接”里改的机型级参数，记到该机型名下，
+                # 下次换走再换回来仍然生效。
+                if inst.profile_id:
+                    for key in self.MACHINE_PARAM_KEYS:
+                        if key in payload["connection"] and key in new_conn:
+                            inst.params_by_machine.setdefault(
+                                inst.profile_id, {})[key] = new_conn.get(key, "")
+            if isinstance(payload.get("launch"), dict):
+                inst.launch = dict(payload["launch"])
+                changed = True
+            if payload.get("rate") is not None:
+                inst.rate = max(0.1, min(300.0, float(payload["rate"])))
+        if payload.get("label") is not None:
+            inst.label = str(payload.get("label") or inst.label)
+        want_reconnect = payload.get("reconnect")
+        if want_reconnect is None:
+            want_reconnect = True
+        reconnected = False
+        if changed and inst.connected and inst.backend is not None and want_reconnect:
+            # 直接 force 重连，不先走 disconnect_source()（后者在单源时会停掉
+            # Sampler/Recorder 并 finish 录制缓存，把一次录制切成两段）。
+            self.connect_source(inst.id, {"mode": inst.kind, "force": True})
+            reconnected = bool(inst.connected)
+        if payload.get("rate") is not None or changed:
+            worker = getattr(inst, "worker", None)
+            if worker is not None:
+                worker.wake()
+        self._save_workspace()
+        self.app.sync_pipeline_from_runtime()
+        self._broadcast_sources()
+        return {"ok": True, "source": inst.status(), "changed": changed,
+                "reconnected": reconnected,
+                "reconnect_required": bool(changed and inst.connected and not reconnected),
                 "sources": [s.status() for s in self.sources.values()]}
 
     def _broadcast_sources(self) -> None:
@@ -2400,9 +4272,150 @@ class SourceManager:
         self._apply_signals(self._flat_signals(), self._fusion_rate(), persist=True)
         self._sync_app_primary()
         self.app.sync_pipeline_from_runtime()
+        try:
+            self.app.prune_source_refs(sid)
+        except Exception as exc:
+            self.app.add_log("清理被删源的通道引用失败: %s" % exc)
         self._broadcast_sources()
         self.app.add_log("移除输入源: %s（%s）" % (inst.label, sid))
         return {"ok": True, "sources": [s.status() for s in self.sources.values()]}
+
+    def _remap_signals_by_name(self, inst: SourceInstance,
+                               previous: Sequence[Signal]) -> List[Signal]:
+        """把旧机型的采样集按**通道名**映射到新符号表。
+
+        换机型 / 换 AXF 时地址整体变了，但“用户看的是哪些变量”不应该丢。
+        映射成功的通道保留颜色/缩放/单位/坐标轴，地址/宽度/类型换成新符号表的；
+        新表里找不到的名字丢弃（由调用方决定要不要用 defaults 兜底）。
+
+        这样即使不重连调试器，采样集也能立刻切到新固件的正确地址。
+        """
+        if not previous or not (inst.catalog or {}):
+            return []
+        variables: Dict[str, Dict[str, Any]] = {}
+        for var in (inst.catalog.get("variables") or []):
+            if not isinstance(var, dict):
+                continue
+            name = str(var.get("name") or var.get("id") or "")
+            if name:
+                variables[name] = var
+        if not variables:
+            return []
+        out: List[Signal] = []
+        for old in previous:
+            var = variables.get(str(old.name or "")) or variables.get(str(old.id or ""))
+            if var is None:
+                continue
+            data = old.to_dict()
+            # 符号表是地址/类型/位域的权威；展示层设置（颜色/缩放/单位/轴）沿用。
+            for key in ("addr", "size", "signed", "type", "float"):
+                if key in var:
+                    data[key] = var[key]
+            data["bit"] = var.get("bit") or None
+            data["id"] = str(var.get("name") or var.get("id") or old.id)
+            data["name"] = data["id"]
+            data["source"] = inst.id
+            data["key"] = inst.id + "::" + data["id"]
+            if not data.get("color"):
+                data["color"] = old.color
+            try:
+                out.append(Signal(data))
+            except Exception:
+                continue
+        return out
+
+    MACHINE_PARAM_KEYS = ("target", "iface", "arch")
+
+    def _machine_param_defaults(self, meta: Dict[str, Any]) -> Dict[str, Any]:
+        """机型自己声明的调试参数默认值（profile.json 的 target/interface）。"""
+        meta = dict(meta or {})
+        target = profiles.resolve_target(str(meta.get("target") or ""), HERE)
+        return {
+            "target": target,
+            "iface": str(meta.get("interface") or ""),
+            "arch": "riscv" if str(meta.get("arch") or "").lower() == "riscv" else "cw32",
+        }
+
+    def _target_belongs_to_other_machine(self, target: str, pid: str) -> bool:
+        """这个 target cfg 是否明显是别的机型的默认值。
+
+        用于加载旧 workspace 时纠正“LKS32-FOC 的源却带着 n32g003.cfg”这类
+        历史数据；用户自己填的、不在任何机型默认值里的 target 不会被覆盖。
+        """
+        raw = str(target or "").strip()
+        if not raw:
+            return False
+        base = os.path.basename(raw.replace("\\", "/")).lower()
+        if not base:
+            return False
+        try:
+            metas = profiles.list_profiles(self.app.profiles_root)
+        except Exception:
+            metas = []
+        for meta in metas:
+            other = str(meta.get("id") or "")
+            if not other or other == pid:
+                continue
+            cand = profiles.resolve_target(str(meta.get("target") or ""), HERE)
+            if cand and os.path.basename(cand.replace("\\", "/")).lower() == base:
+                return True
+        return False
+
+    def _apply_machine_params(self, inst: SourceInstance, old_pid: str,
+                              new_pid: str, meta: Dict[str, Any],
+                              initial: bool = False) -> None:
+        """换机型时切换这台调试器的**机型级**调试参数。
+
+        一颗调试器可能先后服务两个机型；target/iface 属于“机型 ↔ 调试器”
+        的绑定，不属于调试器本身。这里把旧机型的当前值存进
+        ``params_by_machine[旧机型]``，再按新机型自己的存档/默认值回填，
+        避免 LKS32-FOC 的 target 菜单里一直显示 N32G003 的 n32g003.cfg。
+
+        serial/openocd/tcl_port 是调试器级参数，保持不动。
+        ``initial=True`` 用于加载 workspace：用户显式填过的自定义 target 保留，
+        只有“明显属于别的机型”的历史值才纠正。
+        """
+        if not new_pid or not getattr(inst, "kind", ""):
+            return
+        try:
+            fields = set(sources.kind_cls(
+                str(getattr(inst, "kind", "") or "openocd")).connection.fields)
+        except Exception:
+            return
+        if not (fields & set(self.MACHINE_PARAM_KEYS)):
+            return
+        if old_pid and old_pid != new_pid:
+            saved_old = {k: inst.connection.get(k, "")
+                         for k in self.MACHINE_PARAM_KEYS if k in fields}
+            if any(str(v or "").strip() for v in saved_old.values()):
+                inst.params_by_machine[old_pid] = saved_old
+        saved = inst.params_by_machine.get(new_pid) or {}
+        defaults = self._machine_param_defaults(meta)
+        changed = False
+        for key in self.MACHINE_PARAM_KEYS:
+            if key not in fields:
+                continue
+            value = saved.get(key)
+            if value is None:
+                current = inst.connection.get(key, "")
+                if initial and str(current or "").strip():
+                    # 旧 workspace：自定义 target 保留；只有明显属于别的机型才纠正
+                    if key == "target" and self._target_belongs_to_other_machine(
+                            str(current), new_pid):
+                        value = defaults.get(key, "")
+                    elif key == "arch":
+                        value = defaults.get(key, current)
+                    else:
+                        value = current
+                else:
+                    value = defaults.get(key, current)
+            if str(inst.connection.get(key) or "") != str(value or ""):
+                inst.connection[key] = value
+                changed = True
+        if changed:
+            # 旧会话仍是旧 target 起的；下次连接用新参数。不要让 connect 幂等
+            # 命中旧签名而继续用旧 cfg。
+            inst.connect_sig = None
 
     def _assign_profile(self, inst: SourceInstance, profile_id: str,
                         meta: Optional[Dict[str, Any]] = None) -> None:
@@ -2412,10 +4425,14 @@ class SourceManager:
             meta = profiles.read_profile(pid, self.app.profiles_root)
         if meta is None:
             raise RuntimeError("未知机型: %s" % (pid or "?"))
+        same_profile = bool(inst.profile_id) and inst.profile_id == pid
+        old_pid = str(inst.profile_id or "")
+        previous = list(inst.signals or [])
         inst.profile_id = pid
         inst.profile = dict(meta)
         inst.arch = "riscv" if str(meta.get("arch") or "").lower() == "riscv" else "cw32"
         inst.mcu = str(meta.get("mcu") or "")
+        self._apply_machine_params(inst, old_pid, pid, meta)
         try:
             cat = profiles.load_catalog(pid, self.app.profiles_root)
             if cat is None:
@@ -2425,22 +4442,70 @@ class SourceManager:
         except Exception as exc:
             inst.catalog = {}
             inst.error = "加载符号表失败: %s" % exc
-        inst.signals = self._default_signals(inst)
+        # 通道选择属于机型：
+        #   - 同机型（刷新/重复点同一张卡/换 AXF）：保留旧通道并按名字换地址；
+        #   - 换机型：只恢复目标机型 config.json / profile.defaults，**不**把上一个
+        #     机型的同名通道带过来（否则 lks07x_Project 会凭空出现 LKS32-FOC 的信号）。
+        if same_profile:
+            remapped = self._remap_signals_by_name(inst, previous)
+            if remapped:
+                inst.signals = remapped
+            elif previous:
+                names = {str(v.get("name") or v.get("id") or "")
+                         for v in (inst.catalog or {}).get("variables") or []}
+                kept = [s for s in previous if not names or s.name in names]
+                inst.signals = (kept or self._signals_from_machine_config(inst)
+                                or self._default_signals(inst, fallback=False))
+            else:
+                inst.signals = (self._signals_from_machine_config(inst)
+                                or self._default_signals(inst, fallback=False))
+        else:
+            inst.signals = (self._signals_from_machine_config(inst)
+                            or self._default_signals(inst, fallback=False))
 
-    def switch_profile(self, source_id: str, profile_id: str) -> Dict[str, Any]:
+    def switch_profile(self, source_id: str, profile_id: str,
+                       reconnect: bool = False) -> Dict[str, Any]:
+        """把这颗调试器切到另一个机型（机型唯一性：与占用方交换）。
+
+        规则（docs/architecture-layers.md）：
+        - 1 个机型只能绑定 1 个调试器：目标机型已绑在别的调试器上时，
+          两个绑定**交换机型**（两颗调试器都有归属，机型也各自有绑定），
+          而不是把对方的机型抢走留空；
+        - 默认**不断开**：只换符号表并把采样集按名字重映射到新地址；
+          显式 ``reconnect=True``（换另一块目标板）才重建会话。
+        """
         inst = self.sources.get(str(source_id or ""))
         if inst is None:
             raise RuntimeError("未知输入源: %s" % source_id)
-        meta = profiles.read_profile(str(profile_id or ""), self.app.profiles_root)
+        new_pid = str(profile_id or "")
+        meta = profiles.read_profile(new_pid, self.app.profiles_root)
         if meta is None:
             raise RuntimeError("未知机型: %s" % (profile_id or "?"))
-        self.disconnect_source(inst.id, quiet=True)
-        self._assign_profile(inst, str(profile_id), meta)
+        was_connected = bool(inst.connected and inst.backend is not None)
+        if reconnect and was_connected:
+            self.disconnect_source(inst.id, quiet=True)
+        old_pid = str(inst.profile_id or "")
+        # 机型唯一性：目标机型在别的调试器上 → 交换（对方拿走旧机型）
+        swapped = None
+        other = next((x for x in self.sources.values()
+                      if x is not inst and str(x.profile_id or "") == new_pid), None)
+        if other is not None and old_pid:
+            other_meta = profiles.read_profile(old_pid, self.app.profiles_root)
+            if other_meta is not None:
+                if other.connected:
+                    self.disconnect_source(other.id, quiet=True)
+                self._assign_profile(other, old_pid, other_meta)
+                swapped = other.id
+        self._assign_profile(inst, new_pid, meta)
         if inst.id == self.primary_id:
             self._sync_app_primary()
         self._apply_signals(self._flat_signals(), self._fusion_rate(), persist=True)
         self.app.sync_pipeline_from_runtime()
+        self._broadcast_sources()
         return {"ok": True, "source": inst.status(),
+                "was_connected": was_connected,
+                "still_connected": bool(inst.connected and inst.backend is not None),
+                "swapped_with": swapped,
                 "sources": [s.status() for s in self.sources.values()]}
 
     def set_primary(self, source_id: str) -> Dict[str, Any]:
@@ -2472,6 +4537,101 @@ class SourceManager:
             pass
 
     # ---- 连接 ----
+    def _begin_source_recovery(self, worker: SourceWorker, src: Source) -> Any:
+        inst = worker.inst
+        if not inst.lifecycle.acquire(blocking=False):
+            return None
+        try:
+            if (worker._stop_evt.is_set() or inst.worker is not worker
+                    or inst.backend is not src or not inst.enabled):
+                return None
+            if isinstance(src, OpenOcdSource) and not src.riscv and src.proc.serial:
+                # 使用真正成功的后端和序列号；不做 v1/v2 回退、不自动选择其他探针。
+                # 端口只在用户显式钉死 tcl_port 时复用，否则让新进程自己挑空闲端口，
+                # 免得旧进程刚退出、端口还在 TIME_WAIT 里导致一直重连不上。
+                pinned = int((inst.connection or {}).get("tcl_port") or 0)
+                reopen = lambda: self._restart_openocd(src, pinned or 0)
+            elif isinstance(src, AttachedSource):
+                reopen = lambda: self._attach_session(inst, {})
+            else:
+                # 不知道物理探针身份，或重新初始化会 halt（RISC-V）：只离线，不自动接管。
+                reopen = None
+            inst._last_rebuild = time.monotonic()
+            with inst.lock:
+                inst.recovering = reopen is not None
+                inst.connected = False
+                inst.backend = None
+                inst.session = secrets.token_hex(8)
+                if self.app.source is src:
+                    self.app.source = None
+            try:
+                src.close()
+            except Exception as exc:
+                self.app.add_log("回收故障会话失败: %s: %s" % (inst.id, exc))
+            self.app.add_log("输入源%s: %s（%s）" % (
+                "等待自动重连" if reopen else "离线，请手动连接", inst.label, inst.id))
+            self._broadcast_sources()
+            return reopen
+        finally:
+            inst.lifecycle.release()
+
+    def _try_source_recovery(self, worker: SourceWorker, reopen: Any) -> str:
+        inst = worker.inst
+        # 重建会话可能很慢（起 openocd / 重新打开串口），不能握着 lifecycle：
+        # 否则用户点“断开”会卡住 HTTP 线程。只在状态迁移时短暂加锁。
+        with inst.lifecycle:
+            if (worker._stop_evt.is_set() or inst.worker is not worker
+                    or not inst.recovering or not inst.enabled):
+                return "cancelled"
+            token = inst.session
+        try:
+            src = reopen()
+        except Exception as exc:
+            with inst.lifecycle:
+                if inst.session != token:
+                    return "cancelled"
+                inst.error = str(exc) or type(exc).__name__
+            self.app.add_log("输入源自动重连未成功: %s（%s）: %s" % (inst.label, inst.id, exc))
+            return "retry"
+        with inst.lifecycle:
+            if (inst.session != token or not inst.recovering or not inst.enabled
+                    or worker._stop_evt.is_set()):
+                # 期间被手动断开/关闭/换机型：新会话立刻回收，不接管
+                try:
+                    src.close()
+                except Exception:
+                    pass
+                return "cancelled"
+            with inst.lock:
+                inst.backend = src
+                inst.connected = True
+                inst.recoveries = int(getattr(inst, "recoveries", 0)) + 1
+                inst.last_values.clear()
+                inst.last_read_at = None
+                inst.rate_actual = inst.busy_ms = inst.duty = 0.0
+                inst._rate_n = 0
+                inst._rate_t0 = time.monotonic()
+                if inst.id == self.primary_id:
+                    self.app.source = src
+            self._broadcast_sources()
+            # 首个可信采样才解除 recovering；不重启融合、录制或历史会话。
+            return "opened"
+
+    def _restart_openocd(self, old: OpenOcdSource, port: int = 0) -> OpenOcdSource:
+        p = old.proc
+        proc = ocd.OcdProcess(p.paths, port=port, serial=p.serial, verbose=p.verbose)
+        try:
+            client = proc.start(require_cpuid=True)
+            src = OpenOcdSource(proc, client)
+            src.cpuid = old.cpuid
+            src.max_gap, src.max_words = old.max_gap, old.max_words
+            src.region_cost, src.word_cost = old.region_cost, old.word_cost
+            src.calibrated = old.calibrated
+            return src
+        except Exception:
+            proc.stop()
+            raise
+
     def _start_worker(self, inst: SourceInstance) -> None:
         self._stop_worker(inst)
         if not inst.connected or inst.backend is None:
@@ -2492,15 +4652,26 @@ class SourceManager:
             inst.worker = None
 
     def _disconnect_instance(self, inst: SourceInstance) -> None:
+        with inst.lifecycle:
+            self._disconnect_instance_locked(inst)
+
+    def _disconnect_instance_locked(self, inst: SourceInstance) -> None:
         # 先停读线程，再关后端，避免 worker 在 close 期间读旧 socket
         self._stop_worker(inst)
-        src, inst.backend = inst.backend, None
-        inst.connected = False
-        inst.error = ""
-        inst.next_due = 0.0
-        inst.rate_actual = 0.0
-        inst.busy_ms = 0.0
-        inst.duty = 0.0
+        with inst.lock:
+            src, inst.backend = inst.backend, None
+            inst.connected = False
+            inst.recovering = False
+            inst.connect_sig = None
+            inst.session = secrets.token_hex(8)
+            inst.error = ""
+            inst.next_due = 0.0
+            inst.last_values.clear()
+            inst.last_read_at = None
+            inst.last_t = None
+            inst.rate_actual = inst.busy_ms = inst.duty = 0.0
+            inst._rate_n = 0
+            inst._rate_t0 = time.monotonic()
         if src is not None:
             try:
                 src.close()
@@ -2515,8 +4686,9 @@ class SourceManager:
             self.app.source = None
 
     @staticmethod
-    def _port_open(host: str, port: int, timeout: float = 0.6) -> bool:
-        return tcp_port_open(host, port, timeout)
+    def _port_open(host: str, port: int, timeout: float = 0.6,
+                   fresh: bool = True) -> bool:
+        return tcp_port_open(host, port, timeout, fresh=fresh)
 
     def _ensure_launch(self, inst: SourceInstance, host: str, port: int,
                        own: str = "connect") -> None:
@@ -2550,9 +4722,16 @@ class SourceManager:
                .replace("{host}", host)
                .replace("{port}", str(port))
                for x in raw_cmd]
+        # 子进程 stdout 是文件：不 -u 的话启动日志要等缓冲写满才落地，
+        # 拉起失败时就只剩一个空日志文件，完全看不出原因。
+        if (cmd and os.path.basename(cmd[0]).lower().startswith("python")
+                and "-u" not in cmd[:2]):
+            cmd.insert(1, "-u")
         cwd = str(cfg.get("cwd") or "")
         cwd = os.path.abspath(os.path.join(HERE, cwd)) if cwd else HERE
-        log_path = os.path.join(HERE, "runtime",
+        # 运行期目录可被测试/部署覆盖（默认 HERE/runtime）；测试不该往真实 runtime 里写
+        run_dir = str(getattr(self.app.args, "runtime_dir", "") or os.path.join(HERE, "runtime"))
+        log_path = os.path.join(run_dir,
                                 "launch-%s-%s.log" % (inst.id, time.strftime("%Y%m%d-%H%M%S")))
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
         timeout = max(3.0, float(cfg.get("timeout") or 20.0))
@@ -2638,32 +4817,103 @@ class SourceManager:
         except Exception as exc:
             self.app.add_log("停止自定义源服务失败: %s" % exc)
 
-    def _check_probe_exclusive(self, inst: SourceInstance, kind: Any,
-                               payload: Dict[str, Any]) -> None:
-        """一颗调试器只归一个源：别的源已连着同一个 serial 就拒绝。
+    @staticmethod
+    def _canonical_connect_sig(mode: str, conn: Dict[str, Any]) -> Tuple[str, str]:
+        """构造稳定的连接签名：忽略 serial 大小写、路径分隔符与默认/空字段差异。
 
-        两个 OpenOCD 抢同一颗 CMSIS-DAP 时第二个会报 WinError 10054/10038，
-        看起来像“调试器掉线”，所以提前给明确提示。
+        避免页面/脚本重复调用 connect 时因大小写或简写文件名（如 cmsis-dap-v1.cfg
+        与绝对路径）误判参数变更而断开重建，制造采样空洞。
         """
-        if not kind.needs_probe:
-            return
+        norm: Dict[str, Any] = {}
+        for k, v in (conn or {}).items():
+            if v is None:
+                continue
+            if k == "serial":
+                s = str(v).strip().lower()
+                if s:
+                    norm[k] = s
+            elif k in ("iface", "target"):
+                s = str(v).strip().replace("\\", "/")
+                if s:
+                    # 相对 scripts/interface/<name> 与全路径指向同一份 cfg 时用文件名对齐
+                    norm[k] = os.path.basename(s).lower()
+            elif k == "openocd":
+                s = str(v).strip().replace("\\", "/").rstrip("/").lower()
+                if s:
+                    norm[k] = s
+            elif k == "host":
+                s = str(v).strip().lower() or "127.0.0.1"
+                norm[k] = s
+            elif k in ("port", "tcl_port"):
+                try:
+                    n = int(v)
+                except (TypeError, ValueError):
+                    n = 0
+                if n:
+                    norm[k] = n
+            else:
+                s = str(v).strip()
+                if s:
+                    norm[k] = s
+        return (str(mode or "").lower(), json.dumps(norm, sort_keys=True, ensure_ascii=False))
+
+    def _check_probe_exclusive(self, inst: SourceInstance, kind: Any,
+                               payload: Dict[str, Any],
+                               conn_override: Optional[Dict[str, Any]] = None) -> None:
+        """同一调试器（serial / TCL 端点）同时只能有 1 个采样运行。
+
+        调试器可以被多个机型指定（各属不同绑定），但物理上只有一颗探针/一座桥：
+        别的绑定已连着同一身份就拒绝，并给出明确提示。
+        """
         arch = str(payload.get("arch") or (inst.profile or {}).get("arch")
                    or inst.arch or "").lower()
-        if arch in ("riscv", "ch32", "ch32v203", "rv32"):
-            return  # WCH RISC-V 探针允许多开（各自的 sdi 会话不互斥）
-        serial = str(inst.connection.get("serial") or "").strip()
-        if not serial:
+        conn = conn_override if conn_override is not None else (inst.connection or {})
+        if kind.needs_probe:
+            if arch in ("riscv", "ch32", "ch32v203", "rv32"):
+                return  # WCH RISC-V 探针允许多开（各自的 sdi 会话不互斥）
+            identity = str(conn.get("serial") or "").strip().lower()
+            identity_of = lambda x: str((x.connection or {}).get("serial")
+                                        or "").strip().lower()
+            same_kind = lambda x: sources.kind_cls(x.kind).needs_probe
+            what = "调试器 %s" % (identity or "（未指定序列号）")
+        elif str(getattr(kind, "kind", "") or inst.kind) == "attach":
+            host = str(conn.get("host") or "127.0.0.1")
+            try:
+                port = int(conn.get("port") or 0)
+            except (TypeError, ValueError):
+                port = 0
+            if not port:
+                return
+            identity = "%s:%d" % (host, port)
+
+            def identity_of(x):
+                oc = x.connection or {}
+                try:
+                    op = int(oc.get("port") or 0)
+                except (TypeError, ValueError):
+                    op = 0
+                return "%s:%d" % (str(oc.get("host") or "127.0.0.1"), op) if op else ""
+
+            same_kind = lambda x: str(x.kind) == "attach"
+            what = "TCL 端点 %s" % identity
+        else:
+            return
+        if not identity:
             return
         for other in self.sources.values():
-            if other.id == inst.id or not other.connected:
+            if other.id == inst.id or not (other.connected or getattr(other, "recovering", False)):
                 continue
-            if not sources.kind_cls(other.kind).needs_probe:
+            if not same_kind(other):
                 continue
-            used = str((other.connection or {}).get("serial") or "").strip()
-            if used and used.lower() == serial.lower():
-                msg = ("调试器 %s 已被输入源「%s」占用；一颗调试器同时只能挂一个源。"
-                       "请给该源换一个 serial，或先断开「%s」。"
-                       % (serial, other.label, other.label))
+            used = identity_of(other)
+            if used and used == identity:
+                holder_machine = ((other.profile or {}).get("name")
+                                  or other.profile_id or "")
+                msg = ("%s 正被%s采样；同一调试器同时只能运行一个采样。"
+                       "请先断开「%s」，或等它完成。"
+                       % (what,
+                          ("机型「%s」的绑定 " % holder_machine) if holder_machine else "",
+                          other.label))
                 inst.error = msg
                 self.app.last_connect_error = msg
                 raise RuntimeError(msg)
@@ -2672,39 +4922,124 @@ class SourceManager:
         inst = self.sources.get(str(source_id or ""))
         if inst is None:
             raise RuntimeError("未知输入源: %s" % source_id)
+        with inst.lifecycle:
+            return self._connect_source_locked(inst, payload)
+
+    def _connect_source_locked(self, inst: SourceInstance, payload: Dict[str, Any]) -> Dict[str, Any]:
         payload = dict(payload or {})
         mode = str(payload.get("mode") or inst.kind or "openocd").lower()
         kind = sources.kind_cls(mode)
-        # 连接参数按 kind 自己的声明收窄后落到源上，下次连接/重启后仍生效
-        inst.connection = kind.connection.normalize(payload, inst.connection)
-        self._check_probe_exclusive(inst, kind, payload)
-        self._disconnect_instance(inst)
+        # 非强制连接且当前已在线时，忽略 payload 里的空串覆盖，避免缺失字段把
+        # 既有连接参数洗空后误触发重连。
+        effective_payload = dict(payload)
+        if not payload.get("force") and inst.connected and inst.backend is not None:
+            for k in list(effective_payload.keys()):
+                if k in kind.connection.fields and effective_payload[k] in ("", None):
+                    effective_payload.pop(k, None)
+        # 连接参数按 kind 自己的声明收窄；校验通过后再落盘。
+        new_conn = kind.connection.normalize(effective_payload, inst.connection)
+        # 幂等连接：同一颗调试器 + 同一套有效参数，重复“连接”不重建会话。
+        # 页面刷新/自动重连/脚本重试都可能重复调用；以前每次都会先 disconnect，
+        # 制造一次采样空洞（卡片上的“丢点/重连”会白涨）。
+        # 签名刻意不含机型：切机型不重连，之后页面再点一次“连接”也应保持同会话。
+        signature = self._canonical_connect_sig(mode, new_conn)
+        if (not payload.get("force")
+                and inst.connected and inst.backend is not None
+                and inst.kind == mode and inst.connect_sig == signature):
+            return {"ok": True, "unchanged": True, "source": inst.status(),
+                    "chip": inst.chip,
+                    "sources": [s.status() for s in self.sources.values()]}
+        # 先做探针互斥检查，不提前污染 inst.connection 或断开已有连接。
+        self._check_probe_exclusive(inst, kind, payload, conn_override=new_conn)
+
+        old_conn = dict(inst.connection or {})
+        old_kind = inst.kind
+        old_backend = inst.backend
+        was_connected = bool(inst.connected and old_backend is not None)
+        # 判断能否“先建新会话再原子切换”：
+        # 只有“同探针 serial 的 OpenOCD 重连”必须先释放旧进程占用的 USB 探针；
+        # 其余场景（attach / sim / 换另一颗探针）均先打开新后端，失败时保留旧采样不中断！
+        old_serial = str(old_conn.get("serial") or "").strip().lower()
+        new_serial = str(new_conn.get("serial") or "").strip().lower()
+        same_usb_probe = (
+            was_connected
+            and mode == "openocd"
+            and old_kind == "openocd"
+            and (not new_serial or not old_serial or old_serial == new_serial)
+        )
+
+        inst.connection = new_conn
+        # 连接时显式带的 target/iface 视为该机型下的选择（doConnect 会带机型
+        # 默认值，重复写入同值无副作用；用户手填的自定义 cfgs 也能记住）。
+        if inst.profile_id:
+            for key in ("target", "iface"):
+                if key in payload and key in new_conn and str(payload.get(key) or "").strip():
+                    inst.params_by_machine.setdefault(
+                        inst.profile_id, {})[key] = new_conn.get(key, "")
+
+        if same_usb_probe or not was_connected:
+            self._disconnect_instance(inst)
         inst.error = ""
         self.app.last_connect_error = ""
         try:
             src = kind(inst, payload).open()
         except Exception as exc:
+            if was_connected and not same_usb_probe and inst.backend is old_backend:
+                # 原子切换失败：恢复旧连接参数，保留正在运行的旧采样不中断！
+                inst.connection = old_conn
+                inst.error = str(exc) or "连接失败"
+                self.app.last_connect_error = inst.error
+                self.app.add_log("切换连接失败（已保持原采样不中断）: %s（%s）: %s"
+                                 % (inst.label, inst.id, inst.error))
+                raise
             # 连接失败也要落到“对应的调试器/源”上：/api/sources、/api/status
             # 的 sources[].error 会带回源卡片，不再只有一条全局 toast。
             inst.connected = False
             inst.backend = None
+            inst.connect_sig = None
             inst.error = str(exc) or "连接失败"
             inst.next_due = 0.0
             self.app.last_connect_error = inst.error
             self.app.add_log("连接输入源失败: %s（%s）: %s"
                              % (inst.label, inst.id, inst.error))
             raise
-        inst.backend = src
-        inst.connected = True
-        inst.kind = mode
-        inst.started_at_ms = None
-        if inst.id == self.primary_id:
-            self.app.source = src
+        if was_connected and not same_usb_probe:
+            # 新后端已就绪：原地原子替换并回收旧后端，零采样中断窗口
+            with inst.lock:
+                inst.backend = src
+                inst.connected = True
+                inst.recovering = False
+                inst.kind = mode
+                inst.connect_sig = signature
+                inst.session = secrets.token_hex(8)
+                inst.error = ""
+                inst.next_due = 0.0
+                if inst.id == self.primary_id:
+                    self.app.source = src
+            if old_backend is not None and old_backend is not src:
+                try:
+                    old_backend.close()
+                except Exception as exc:
+                    self.app.add_log("关闭旧源后端失败: %s: %s" % (inst.id, exc))
+            if getattr(inst, "worker", None) is None or not inst.worker.is_alive():
+                self._start_worker(inst)
+            else:
+                inst.worker.wake()
+        else:
+            with inst.lock:
+                inst.backend = src
+                inst.connected = True
+                inst.recovering = False
+                inst.kind = mode
+                inst.connect_sig = signature
+                inst.started_at_ms = None
+                if inst.id == self.primary_id:
+                    self.app.source = src
+            self._start_worker(inst)
         self.app.sampler.set_source(self.aggregate)
         self.app.sampler.set_signals(self._flat_signals(), self._fusion_rate())
         if not self.app.sampler.recorder.active:
             self.app._begin_recording()
-        self._start_worker(inst)
         self._broadcast_sources()
         self.app.add_log("已连接输入源: %s（%s %s）" % (
             inst.label, inst.id, "仿真" if mode == "sim" else mode))
@@ -2757,9 +5092,16 @@ class SourceManager:
         port = int(conn.get("tcl_port") or 0)
         serial = str(conn.get("serial") or "").strip() if inst.arch != "riscv" else ""
         timeout_s = float(conn.get("timeout") or 15.0)
-        # 同一颗探针可能只有 v2(WinUSB) 或只有 v1(HID) 能用（H7-TOOL vs Air32），
-        # serial 还可能因 Windows PNP 大写而匹配不上固件里的小写序列号。
-        # 逐个候选试；只有「探针没打开/协议不通」才继续，接线/目标错误直接抛。
+        # 【禁止自动选择探针】机器上常同时插多颗探针（H7-TOOL + WCH-Link），
+        # OpenOCD 在没指定 serial 时会连第一颗、读另一块板的内存，得到看似
+        # “异常”的值（实测 0x000F156F=988527），且极难察觉。
+        # 因此 ARM 调试必须明确指定 serial；RISC-V(wlinke) 由专用后端处理，
+        # 不走这条 cmsis-dap 自动选择路径。
+        if inst.arch != "riscv" and not serial:
+            raise RuntimeError(
+                "调试器未指定序列号，已禁止自动选择探针（避免连错板）。\n"
+                "请在「调试器」里选择一颗具体探针的 serial 后再连接。")
+        # 只试序列号的原样/大小写变体，绝不回退到空 serial。
         ifaces = [paths.iface] + _cmsis_dap_iface_alternates(paths.iface)
         serials = _serial_case_variants(serial)
         proc = None
@@ -2790,7 +5132,32 @@ class SourceManager:
             if proc is not None:
                 break
         if proc is None or client is None:
-            raise last_exc or RuntimeError("无法启动 OpenOCD")
+            hint = ""
+            try:
+                devs = (usb_devices.enumerate_devices().get("supported") or [])
+                want = str(serial or "").strip().lower()
+                mine = [d for d in devs
+                        if not want or str(d.get("serial") or "").strip().lower() == want]
+                if not mine and want:
+                    hint = ("未找到序列号 %s 的探针；当前枚举：%s"
+                            % (serial, "; ".join(
+                                "%s(%s)" % (d.get("name"), d.get("serial") or "?")
+                                for d in devs[:6]) or "无"))
+                elif mine:
+                    names = ", ".join(
+                        "%s[%s/%s]" % (d.get("name"), d.get("backend") or "?",
+                                      d.get("arch") or "?") for d in mine[:4])
+                    hint = "探针枚举: " + names
+                    if any(str(d.get("backend") or "") == "wlinke"
+                           or str(d.get("arch") or "") == "riscv" for d in mine):
+                        hint += ("\n提示: WCH-Link 当前处于 RISC-V(SDI) 模式，"
+                                 "调试 ARM 目标(N32G003)需要切到 DAP/CMSIS-DAP 模式")
+            except Exception:
+                hint = ""
+            base = last_exc or RuntimeError("无法启动 OpenOCD")
+            if hint:
+                raise RuntimeError("%s\n%s" % (base, hint))
+            raise base
         src = OpenOcdSource(proc, client)
         src.riscv = (inst.arch == "riscv")
         scan = prof.get("scan") if isinstance(prof.get("scan"), dict) else {}
@@ -2838,15 +5205,31 @@ class SourceManager:
         client = ocd.TclClient(host, port, timeout=4.0)
         try:
             client.connect()
+            client.install_reader()
         except Exception:
-            self._stop_launch(inst, force=True)
+            client.close()
+            self._stop_launch(inst)
             raise
-        src = AttachedSource(host, port, client)
-        client.install_reader()
-        try:  # cpuid 读不到不算失败（自定义设备不一定有内核寄存器）
+        src = AttachedSource(client, host, port)
+        # 连上端口不等于能用：先做一次真实读。只实现 read_memory 的桥
+        # （custom/README.md 的约定）在这里自动降级，而不是等采样时第一次报错。
+        try:
             src.cpuid = client.read_words(0xE000ED00, 1)[0]
-        except Exception:
+        except Exception as exc:
+            try:
+                client.read_memory_words(0xE000ED00, 1)
+            except Exception:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+                self._stop_launch(inst)
+                raise RuntimeError(
+                    "TCL 端点 %s:%d 已连上但不回数据（ms_read / read_memory 都失败）：%s"
+                    % (host, port, exc))
+            client.use_ms_read = False
             src.cpuid = None
+            self.app.add_log("TCL 端点不认 ms_read，改用 read_memory: %s:%s" % (host, port))
         try:
             inst.chip = self._probe_source_chip(inst, src)
         except Exception:
@@ -3206,7 +5589,7 @@ class SourceManager:
                 raise RuntimeError("编译成功但找不到 AXF，已中止烧录: %s" % raw_axf)
 
         old_ids = [str(x.id) for x in list(inst.signals)]
-        was_connected = bool(inst.connected)
+        was_connected = bool(inst.connected or inst.recovering)
         if was_connected:
             self.disconnect_source(inst.id, quiet=True)
         cwd = (os.path.dirname(profiles.host_path(plan["project"]))
@@ -3409,7 +5792,9 @@ class App:
         self.profile_error = ""
         self.mcu = ""
         self.hub = Hub()
-        self.sampler = Sampler(self.hub)
+        self.sampler = Sampler(self.hub, history_points=getattr(
+            args, "history_points", 40000))
+        self.sampler.wall_start = lambda: self.wall_start_ms()
         self.source: Optional[Source] = None
         self.catalog: Dict[str, Any] = {}
         self.catalog_error = ""
@@ -3641,14 +6026,48 @@ class App:
         return out
 
     def profiles_payload(self) -> Dict[str, Any]:
+        """机型列表。**缓存 2s**：status_payload 每秒调用，读 12 个 profile.json
+        实测 8ms；任何机型写操作后调 ``_invalidate_profiles_cache()``。"""
+        now = time.monotonic()
+        cache = getattr(self, "_profiles_cache", None)
+        if cache is not None and now < cache[0]:
+            return copy.deepcopy(cache[1])
         index = profiles.load_index(self.profiles_root)
         items = [profiles.summary(m, self.profiles_root)
                  for m in profiles.list_profiles(self.profiles_root)]
         active = str((self.profile or {}).get("id") or index.get("active") or "")
         for it in items:
             it["active"] = it["id"] == active
-        return {"schema": index.get("schema", 1), "active": active, "items": items,
-                "error": self.profile_error}
+        out = {"schema": index.get("schema", 1), "active": active, "items": items,
+               "error": self.profile_error}
+        self._profiles_cache = (now + 2.0, copy.deepcopy(out))
+        return out
+
+    def _invalidate_profiles_cache(self) -> None:
+        self._profiles_cache = None
+
+    def machines_payload(self) -> Dict[str, Any]:
+        """机型目录 + 每个机型绑定了哪些调试器（分层模型的联系视图）。"""
+        data = self.profiles_payload()
+        manager = getattr(self, "manager", None)
+        sources = list(manager.sources.values()) if manager is not None else []
+        for item in data.get("items") or []:
+            pid = str(item.get("id") or "")
+            item["bindings"] = [
+                inst.status() for inst in sources
+                if str(inst.profile_id or "") == pid
+            ]
+        data["primary"] = manager.primary_id if manager is not None else ""
+        # 未绑定机型的调试器也列出来，页面可以提示“这颗调试器空闲/可绑”
+        bound_ids = {str(inst.profile_id or "") for inst in sources}
+        data["unbound_debuggers"] = [
+            inst.status() for inst in sources
+            if not str(inst.profile_id or "") or str(inst.profile_id) not in {
+                str(x.get("id") or "") for x in data.get("items") or []
+            }
+        ]
+        data["bound_machines"] = sorted(x for x in bound_ids if x)
+        return data
 
     def profile_config_payload(self, pid: str = "") -> Dict[str, Any]:
         """GET /api/profiles/config?id=<ID>：只读某机型已保存的 config.json。"""
@@ -3676,19 +6095,45 @@ class App:
             meta = profiles.write_profile(meta, self.profiles_root)
         manager = getattr(self, "manager", None)
         was_connected = False
+        still_connected = False
+        switched_source = ""
+        bound = False
+        auto_bound = False
         if manager is not None:
-            inst = manager.primary()
-            if inst is None:
-                raise RuntimeError("没有可切换的输入源")
-            was_connected = inst.connected
-            res = manager.switch_profile(inst.id, pid)
-            self.catalog = inst.catalog
-            self.profile = inst.profile
-            self.arch = inst.arch
-            self.mcu = inst.mcu
-            self.signals_path = profiles.signals_path(pid, self.profiles_root)
-            self.chip = inst.chip
+            # 机型绑定调试器：优先用目标机型自己的绑定；没有绑定时先挑空闲
+            # 调试器，再退化为“把当前调试器绑到目标机型”（只改这一个绑定）。
+            inst, auto_bound = manager.pick_source_for_machine(pid)
+            if inst is not None:
+                bound = True
+                was_connected = bool(inst.connected)
+                switched_source = inst.id
+                # 先把“当前绑定”指到目标机型自己的源，再只换符号（不重连）。
+                if manager.primary_id != inst.id:
+                    manager.primary_id = inst.id
+                manager.switch_profile(inst.id, pid, reconnect=False)
+                manager._save_workspace()
+                manager._sync_app_primary()
+                self.catalog = inst.catalog
+                self.profile = inst.profile
+                self.arch = inst.arch
+                self.mcu = inst.mcu
+                self.signals_path = profiles.signals_path(pid, self.profiles_root)
+                self.chip = inst.chip
+                still_connected = bool(inst.connected and inst.backend is not None)
+            else:
+                # 目标机型没有可用绑定：只切“机型视图”，不碰任何调试器。
+                was_connected = any(
+                    s.connected and s.backend is not None
+                    for s in manager.sources.values())
+                self._apply_profile_meta(meta)
+                self.signals_path = profiles.signals_path(pid, self.profiles_root)
+                with self.catalog_lock:
+                    self.catalog = data
+                self.chip = None
+                still_connected = was_connected
+                switched_source = manager.primary_id
         else:
+            # 旧单源路径没有绑定层：目标 cfg 可能变了，仍按老行为断开。
             was_connected = self.source is not None
             self.disconnect()
             self.chip = None
@@ -3699,10 +6144,14 @@ class App:
                 self.catalog = data
             self.restore_sampler_for_profile()
         profiles.set_active(pid, self.profiles_root)
+        self._invalidate_profiles_cache()
         saved = profiles.read_config(pid, self.profiles_root)
-        self.add_log("切换机型: %s（%d 变量 / %d 外设）"
+        self.add_log("切换机型: %s（%d 变量 / %d 外设）%s"
                      % (pid, len(data.get("variables") or []),
-                        len(data.get("peripherals") or [])))
+                        len(data.get("peripherals") or []),
+                        "，保持调试器连接" if still_connected else
+                        ("，该机型未绑定调试器" if manager is not None and not bound
+                         else "")))
         return {
             "ok": True,
             "profile": profiles.summary(meta, self.profiles_root),
@@ -3711,6 +6160,11 @@ class App:
             "config": saved.get("config") if isinstance(saved.get("config"), dict) else {},
             "config_saved_at": str(saved.get("saved_at") or ""),
             "was_connected": was_connected,
+            # 页面据此提示“已切换，采样未中断”或“该机型未绑定调试器”。
+            "still_connected": still_connected,
+            "bound": bound,
+            "auto_bound": auto_bound,
+            "source": switched_source,
         }
 
     def _filter_machine_config(self, cfg: Dict[str, Any], pid: str) -> Dict[str, Any]:
@@ -3871,6 +6325,7 @@ class App:
         pid = str(pid or (self.profile or {}).get("id") or "").strip()
         if not pid:
             raise RuntimeError("未指定机型")
+        self._invalidate_profiles_cache()
         res = profiles.rebuild(pid, self.profiles_root)
         if pid == str((self.profile or {}).get("id") or ""):
             self._apply_profile_meta(res["profile"])
@@ -4028,15 +6483,64 @@ class App:
         os.replace(tmp, self.signals_path)
 
     def _save_import_file(self, data: bytes, name: str, default: str) -> str:
-        """把上传文件落到 imports/（不改原工程目录），返回宿主可读路径。"""
+        """把上传文件落到 imports/（不改原工程目录），返回宿主可读路径。
+
+        **同一份内容只存一次**：按 sha256 查 imports/ 里已有的同名文件，内容一致就
+        复用。否则每次“新增信号”都把同一份 AXF 再存一遍（时间戳前缀不同），
+        下游就会以为这是新固件，再建出一个 ``xxx-2`` 机型。
+        """
+        import hashlib
         os.makedirs(self.import_dir, exist_ok=True)
-        stamp = time.strftime("%Y%m%d_%H%M%S") + "_%d" % (time.time_ns() % 1000000)
         base = os.path.basename(name or default)
-        base = re.sub(r"[^A-Za-z0-9_.-]+", "_", base)[:96]
-        path = os.path.join(self.import_dir, stamp + "_" + (base or default))
+        base = re.sub(r"[^A-Za-z0-9_.-]+", "_", base)[:96] or default
+        digest = hashlib.sha256(data).hexdigest()
+        try:
+            for existing in os.listdir(self.import_dir):
+                if not existing.endswith("_" + base):
+                    continue
+                full = os.path.join(self.import_dir, existing)
+                if not os.path.isfile(full) or os.path.getsize(full) != len(data):
+                    continue
+                try:
+                    with open(full, "rb") as f:
+                        if hashlib.sha256(f.read()).hexdigest() == digest:
+                            return full
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        stamp = time.strftime("%Y%m%d_%H%M%S") + "_%d" % (time.time_ns() % 1000000)
+        path = os.path.join(self.import_dir, stamp + "_" + base)
         with open(path, "wb") as f:
             f.write(data)
         return path
+
+    def _find_profile_by_axf_bytes(self, data: bytes) -> Optional[Dict[str, Any]]:
+        """按内容找已指向这份 AXF 的机型（不需要先落盘）。"""
+        if not data:
+            return None
+        import hashlib
+        digest = hashlib.sha256(data).hexdigest()
+        for meta in profiles.list_profiles(self.profiles_root):
+            cand = profiles.host_path(str((meta.get("source") or {}).get("axf") or ""))
+            try:
+                if cand and os.path.isfile(cand) and os.path.getsize(cand) == len(data):
+                    with open(cand, "rb") as f:
+                        if hashlib.sha256(f.read()).hexdigest() == digest:
+                            return meta
+            except OSError:
+                continue
+        return None
+
+    def _find_profile_by_axf(self, axf_path: str) -> Optional[Dict[str, Any]]:
+        """已经有机型指向这份 AXF 时返回它（用于“新增信号”去重）。"""
+        want = os.path.normcase(os.path.abspath(profiles.host_path(str(axf_path or ""))))
+        for meta in profiles.list_profiles(self.profiles_root):
+            src = meta.get("source") or {}
+            cand = profiles.host_path(str(src.get("axf") or ""))
+            if cand and os.path.normcase(os.path.abspath(cand)) == want:
+                return meta
+        return None
 
     def _parse_register_table(self, data: bytes,
                               name: str) -> Tuple[List[Dict[str, Any]], str, str]:
@@ -4135,6 +6639,30 @@ class App:
 
         # ---------------------------------------------------------------- 新建机型
         if target == "new":
+            # 同一份 AXF 已经是某个机型的来源：不建重复机型，改为更新那个机型。
+            # “复制机型”请走 profiles/create（base=...），那是显式要一份副本。
+            existing = self._find_profile_by_axf_bytes(axf_bytes or b"")
+            # 同一份 AXF 永远复用（要副本请用“复制当前机型”/profiles/create），
+            # 否则每次编译后重新导入都会堆出 xxx-2/-3 重复机型。
+            if existing is not None:
+                pid0 = str(existing.get("id") or "")
+                self.add_log("AXF 已属于机型 %s，复用它而不是新建重复机型" % pid0)
+                meta0 = dict(existing)
+                saved0 = profiles.read_config(pid0, self.profiles_root)
+                res0 = {
+                    "ok": True, "created": False, "reused_profile": True,
+                    "profile": profiles.summary(meta0, self.profiles_root),
+                    "profiles": self.profiles_payload(),
+                    "catalog": profiles.load_catalog(pid0, self.profiles_root) or {},
+                    "config": saved0.get("config") if isinstance(saved0.get("config"), dict) else {},
+                    "config_saved_at": str(saved0.get("saved_at") or ""),
+                    "was_connected": False,
+                    "counts": dict(meta0.get("counts") or {}),
+                }
+                if activate:
+                    res0.update(self.switch_profile(pid0))
+                    res0["created"] = False
+                return res0
             info = gen_signals.inspect_elf(axf_path)  # type: ignore[union-attr]
             svd_path = table_path if table_source == "svd" else ""
             svd_meta = gen_signals.svd_info(svd_path) if svd_path else {}  # type: ignore[union-attr]
@@ -4430,6 +6958,317 @@ class App:
             "modified_reason": reason,
         }
 
+    def update_machine_params(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """只改机型属性（arch / target / interface / mcu），不重建符号、不重连。
+
+        target 属于机型：改完以后所有绑定该机型的调试器自动用新 cfg
+        （下次连接生效；已连接的会话保持到用户点“重连”）。
+        """
+        payload = dict(payload or {})
+        pid = str(payload.get("profile") or (self.profile or {}).get("id") or "").strip()
+        if not pid:
+            raise RuntimeError("未指定机型")
+        meta = profiles.read_profile(pid, self.profiles_root)
+        if meta is None:
+            raise RuntimeError("未知机型: %s" % pid)
+        changed: Dict[str, Any] = {}
+        for key in ("arch", "target", "interface", "mcu"):
+            if key not in payload:
+                continue
+            value = str(payload.get(key) or "").strip()
+            if key == "arch":
+                value = "riscv" if value.lower() == "riscv" else "cw32"
+            if key == "target" and value:
+                value = profiles.resolve_target(value, HERE)
+            if str(meta.get(key) or "") != value:
+                meta[key] = value
+                changed[key] = value
+        if not changed:
+            return {"ok": True, "unchanged": True, "profile": profiles.summary(meta, self.profiles_root),
+                    "sources": [s.status() for s in self.manager.sources.values()]}
+        profiles.write_profile(meta, self.profiles_root)
+        manager = getattr(self, "manager", None)
+        touched: List[str] = []
+        if manager is not None:
+            for inst in manager.sources.values():
+                if str(inst.profile_id or "") != pid:
+                    continue
+                # 已有会话继续用旧 cfg；只更新“下次连接”的参数，不重连。
+                for key in ("target", "iface", "arch"):
+                    src_key = {"iface": "interface"}.get(key, key)
+                    if src_key in changed:
+                        inst.connection[key] = changed[src_key]
+                        inst.params_by_machine.setdefault(pid, {})[key] = changed[src_key]
+                inst.arch = "riscv" if str(meta.get("arch") or "").lower() == "riscv" else "cw32"
+                inst.profile = dict(meta)
+                if inst.connect_sig is not None:
+                    inst.connect_sig = None   # 下次 connect 用新参数，不被幂等命中
+                touched.append(inst.id)
+            manager._save_workspace()
+            manager._broadcast_sources()
+        self.add_log("机型调试参数已更新: %s %s（绑定 %s 下次连接生效）"
+                     % (pid, ", ".join("%s=%s" % kv for kv in changed.items()),
+                        ", ".join(touched) or "无"))
+        return {"ok": True, "changed": changed, "rebound_sources": touched,
+                "profile": profiles.summary(meta, self.profiles_root),
+                "profiles": self.profiles_payload(),
+                "sources": [s.status() for s in self.manager.sources.values()]}
+
+    def prune_source_refs(self, source_id: str = "") -> int:
+        """清掉机型 config/sampler 里指向“已删除/不存在”源的通道行。
+
+        删除源只删 workspace 里的绑定；profiles/<机型>/config.json 和
+        sampler.json 里仍留着 `source: "tcl"` 的行，页面每次启动都会还原成
+        “源已移除 · N 路”的幽灵条目。这里按当前有效源集合裁剪。
+        """
+        sid = str(source_id or "")
+        valid = {str(x) for x in self.manager.sources}
+        valid.update({"", "default", "__virtual__"})
+        # 每个源当前符号表里的通道名：用来清掉“源还在、名字已不属于该机型”的行
+        # （历史 _default_signals 兜底写进来的测试固件通道）。
+        valid_names: Dict[str, set] = {}
+        for _sid, _inst in self.manager.sources.items():
+            names = set()
+            for v in ((_inst.catalog or {}).get("variables") or []):
+                n = str(v.get("name") or v.get("id") or "")
+                if n:
+                    names.add(n)
+            for p in ((_inst.catalog or {}).get("peripherals") or []):
+                for r in (p.get("regs") or []):
+                    ln = "%s.%s" % (p.get("name") or "", r.get("name") or "")
+                    names.add(ln)
+                    for b in (r.get("bits") or []):
+                        names.add("%s.%s" % (ln, b.get("name") or ""))
+            if names:
+                valid_names[str(_sid)] = names
+        removed = 0
+
+        def keep(row: Dict[str, Any]) -> bool:
+            if not isinstance(row, dict):
+                return False
+            src = str(row.get("source") or "")
+            if not src:
+                # 老存档只有 id/key 里的 "源::通道" 前缀
+                raw = str(row.get("key") or row.get("id") or "")
+                src = raw.split("::", 1)[0] if "::" in raw else ""
+            if src in valid:
+                names = valid_names.get(src)
+                if names:
+                    local = str(row.get("name") or row.get("localId") or "")
+                    if local and local not in names:
+                        return False   # 不属于该源当前符号表
+                return True
+            if sid and src != sid:
+                return True          # 定向删除时，别的引用不动
+            return False
+
+        try:
+            metas = profiles.list_profiles(self.profiles_root)
+        except Exception:
+            metas = []
+        for meta in metas:
+            pid = str(meta.get("id") or "")
+            if not pid:
+                continue
+            try:
+                cfg_wrap = profiles.read_config(pid, self.profiles_root)
+                cfg = cfg_wrap.get("config") if isinstance(cfg_wrap, dict) else None
+                if isinstance(cfg, dict):
+                    changed = False
+                    for key in ("rows", "signals"):
+                        rows = cfg.get(key)
+                        if not isinstance(rows, list) or not rows:
+                            continue
+                        kept = [r for r in rows if keep(r)]
+                        if len(kept) != len(rows):
+                            cfg[key] = kept
+                            removed += len(rows) - len(kept)
+                            changed = True
+                    if changed:
+                        profiles.save_config(pid, cfg, self.profiles_root)
+            except Exception as exc:
+                self.add_log("清理机型 %s 的失效源引用失败: %s" % (pid, exc))
+            # sampler.json 同样可能残留
+            try:
+                path = self._sampler_state_path(pid)
+                if os.path.isfile(path):
+                    with open(path, "r", encoding="utf-8-sig") as f:
+                        state = json.load(f)
+                    sigs = state.get("signals") if isinstance(state, dict) else None
+                    if isinstance(sigs, list) and sigs:
+                        kept = [r for r in sigs if keep(r)]
+                        if len(kept) != len(sigs):
+                            state["signals"] = kept
+                            removed += len(sigs) - len(kept)
+                            with open(path, "w", encoding="utf-8") as f:
+                                json.dump(state, f, ensure_ascii=False,
+                                          separators=(",", ":"))
+            except Exception:
+                pass
+        if removed:
+            self._invalidate_profiles_cache()
+            self.add_log("清理失效源引用: %d 行" % removed)
+        return removed
+
+
+        """只替换机型的寄存器表（SVD/JSON），AXF 变量与地址保持不变。
+
+        原子操作：先写 profile，重建符号表；重建失败就回滚原 profile，
+        避免出现“点一下寄存器表，整页变量都没了”。
+        """
+        payload = dict(payload or {})
+        pid = str(payload.get("profile") or (self.profile or {}).get("id") or "").strip()
+        path = str(payload.get("path") or "").strip()
+        if not pid:
+            raise RuntimeError("当前没有激活机型，请用 profile 指定")
+        if not path or not os.path.isfile(path):
+            raise RuntimeError("寄存器表文件不存在: %s" % (path or "?"))
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in (".svd", ".json"):
+            raise RuntimeError("只支持 .svd 或 .json 寄存器表")
+        old_meta = profiles.read_profile(pid, self.profiles_root)
+        if old_meta is None:
+            raise RuntimeError("未知机型: %s" % pid)
+        meta = dict(old_meta)
+        src = dict(meta.get("source") or {})
+        if ext == ".svd":
+            src["svd"] = path
+            src["table"] = ""
+        else:
+            src["table"] = path
+            src["svd"] = ""
+        meta["source"] = src
+        profiles.write_profile(meta, self.profiles_root)
+        self._invalidate_profiles_cache()
+        try:
+            res = self.build_profile(pid)
+        except Exception as exc:
+            # 回滚：原配置和原符号表都还在
+            profiles.write_profile(old_meta, self.profiles_root)
+            self._invalidate_profiles_cache()
+            raise RuntimeError("寄存器表未能应用（已保留原配置）: %s" % exc)
+        # 非激活机型：同步它的绑定源目录
+        if pid != str((self.profile or {}).get("id") or ""):
+            for inst in self.manager.sources.values():
+                if str(inst.profile_id or "") == pid:
+                    try:
+                        self.manager._load_profile_for(inst)
+                    except Exception:
+                        pass
+            self.manager._apply_signals(
+                self.manager._flat_signals(), self.manager._fusion_rate(), persist=True)
+            self.manager._broadcast_sources()
+        return {"ok": True,
+                "profile": profiles.summary(
+                    profiles.read_profile(pid, self.profiles_root), self.profiles_root),
+                "profiles": self.profiles_payload(),
+                "catalog": res.get("catalog"),
+                "counts": res.get("counts")}
+
+    def preview_catalog(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """导入 AXF 前预览：变量数、现有通道的地址变化/丢失。
+
+        直接覆盖 AXF 很危险：新固件变量顺序一变，`motor.rpm` 可能从
+        0x...144 挪到 0x...140，页面继续读旧地址就会得到 876968 这种怪值。
+        这里先对比，前端确认后再真正应用。
+        """
+        payload = dict(payload or {})
+        pid = str(payload.get("profile") or (self.profile or {}).get("id") or "").strip()
+        axf = resolve_source_path(str(payload.get("axf") or "").strip())
+        if not axf or not os.path.isfile(axf):
+            raise RuntimeError("AXF 文件不存在: %s" % (axf or "?"))
+        meta = profiles.read_profile(pid, self.profiles_root) if pid else None
+        if meta is None:
+            raise RuntimeError("未知机型: %s" % (pid or "?"))
+        header = str((meta.get("source") or {}).get("header") or "")
+        try:
+            import gen_signals
+            cat = gen_signals.build(axf, header)
+        except Exception as exc:
+            raise RuntimeError("解析 AXF 失败: %s" % exc)
+        variables = {str(v.get("name") or ""): v for v in (cat.get("variables") or [])}
+        moved: List[Dict[str, Any]] = []
+        missing: List[str] = []
+        try:
+            cfg = (profiles.read_config(pid, self.profiles_root).get("config") or {})
+        except Exception:
+            cfg = {}
+        for row in (cfg.get("rows") or cfg.get("signals") or []):
+            if not isinstance(row, dict):
+                continue
+            name = str(row.get("name") or row.get("localId") or "")
+            if not name:
+                continue
+            var = variables.get(name)
+            if var is None:
+                missing.append(name)
+                continue
+            try:
+                old_addr = int(row.get("addr"))
+                new_addr = int(var.get("addr"))
+            except (TypeError, ValueError):
+                continue
+            if old_addr != new_addr:
+                moved.append({"name": name, "from": old_addr, "to": new_addr})
+        return {"ok": True,
+                "counts": {"variables": len(variables),
+                           "peripherals": len(cat.get("peripherals") or [])},
+                "moved": moved[:40], "missing": missing[:40],
+                "mcu": str((cat.get("meta") or {}).get("mcu") or "")}
+
+    def apply_register_table(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """只替换机型的寄存器表（SVD/JSON），AXF 变量与地址保持不变。
+
+        原子操作：先写 profile，重建符号表；重建失败就回滚原 profile，
+        避免出现“点一下寄存器表，整页变量都没了”。
+        """
+        payload = dict(payload or {})
+        pid = str(payload.get("profile") or (self.profile or {}).get("id") or "").strip()
+        path = str(payload.get("path") or "").strip()
+        if not pid:
+            raise RuntimeError("当前没有激活机型，请用 profile 指定")
+        if not path or not os.path.isfile(path):
+            raise RuntimeError("寄存器表文件不存在: %s" % (path or "?"))
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in (".svd", ".json"):
+            raise RuntimeError("只支持 .svd 或 .json 寄存器表")
+        old_meta = profiles.read_profile(pid, self.profiles_root)
+        if old_meta is None:
+            raise RuntimeError("未知机型: %s" % pid)
+        meta = dict(old_meta)
+        src = dict(meta.get("source") or {})
+        if ext == ".svd":
+            src["svd"] = path
+            src["table"] = ""
+        else:
+            src["table"] = path
+            src["svd"] = ""
+        meta["source"] = src
+        profiles.write_profile(meta, self.profiles_root)
+        self._invalidate_profiles_cache()
+        try:
+            res = self.build_profile(pid)
+        except Exception as exc:
+            profiles.write_profile(old_meta, self.profiles_root)
+            self._invalidate_profiles_cache()
+            raise RuntimeError("寄存器表未能应用（已保留原配置）: %s" % exc)
+        if pid != str((self.profile or {}).get("id") or ""):
+            for inst in self.manager.sources.values():
+                if str(inst.profile_id or "") == pid:
+                    try:
+                        self.manager._load_profile_for(inst)
+                    except Exception:
+                        pass
+            self.manager._apply_signals(
+                self.manager._flat_signals(), self.manager._fusion_rate(), persist=True)
+            self.manager._broadcast_sources()
+        return {"ok": True,
+                "profile": profiles.summary(
+                    profiles.read_profile(pid, self.profiles_root), self.profiles_root),
+                "profiles": self.profiles_payload(),
+                "catalog": res.get("catalog"),
+                "counts": res.get("counts")}
+
     def update_catalog_source(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """按本机文件路径更新机型的 AXF/SVD/头文件并立即重建符号表。
 
@@ -4444,6 +7283,7 @@ class App:
         if old_meta is None:
             raise RuntimeError("未知机型: %s" % pid)
         old_signal_ids = [str(s.id) for s in list(self.sampler.signals)]
+        old_signal_objs = list(self.sampler.signals)
         meta = dict(old_meta)
         src = dict(meta.get("source") or {})
         changed: Dict[str, str] = {}
@@ -4530,9 +7370,29 @@ class App:
         summary = (res["profile"] if is_active
                    else profiles.summary(res["profile"], self.profiles_root))
         profiles_payload = self.profiles_payload()
+        manager = getattr(self, "manager", None)
         restored_ids: List[str] = []
-        if is_active and old_signal_ids:
-            # 按 id 把原来的采样通道映射到新符号表；API-only 场景下更新完还能直接截图
+        rebound_ids: List[str] = []
+        if manager is not None:
+            # 换了 AXF/SVD 不只是“当前页面的符号表”变了：所有绑定该机型的调试器
+            # 都要按名字重映射采样集（地址换新），但一个连接都不重建。
+            for inst in list(manager.sources.values()):
+                if str(inst.profile_id or "") != pid:
+                    continue
+                manager._assign_profile(inst, pid)
+                # API-only 场景（例如截图脚本）可能直接给 sampler 设了通道，
+                # 这些通道不在源实例的 signals 里；更新后按名字一并救回来。
+                if old_signal_objs and inst.id == manager.primary_id:
+                    rescued = manager._remap_signals_by_name(inst, old_signal_objs)
+                    if rescued:
+                        inst.signals = rescued
+                restored_ids.extend(str(s.id) for s in inst.signals)
+                rebound_ids.append(inst.id)
+            manager._apply_signals(manager._flat_signals(),
+                                   manager._fusion_rate(), persist=True)
+            manager._broadcast_sources()
+        elif is_active and old_signal_ids:
+            # 兼容没有多源管理器的旧路径：按 id 把原来的采样通道映射到新符号表
             restored: List[Signal] = []
             for sid in old_signal_ids:
                 sig = self._find_signal(sid)
@@ -4563,6 +7423,7 @@ class App:
             "counts": res["counts"],
             "changed": dict(changed),
             "restored_signals": restored_ids,
+            "rebound_sources": rebound_ids,
             "source": src_info["source"],
             "exists": src_info["exists"],
         }
@@ -5225,9 +8086,81 @@ class App:
                 item["in_use"] = bool(users)
         return data
 
+    def time_payload(self, t_ms: Optional[float] = None,
+                     wall_ms: Optional[float] = None) -> Dict[str, Any]:
+        """时间轴换算：页面显示的 t=xxx 就是 /api/history 的 t_ms。"""
+        base = self.wall_start_ms()
+        sampler = self.sampler
+        last_t = sampler.last_t
+        out: Dict[str, Any] = {
+            "ok": True,
+            "unit": "ms",
+            "axis": "t_ms = 服务启动以来的毫秒；页面提示里的 t= 就是它",
+            "formula": "wall_ms = wall_start_ms + t_ms",
+            "run_id": sampler.epoch,
+            "wall_start_ms": base,
+            "server_wall_ms": time.time() * 1000.0,
+            "last_t_ms": last_t,
+            "last_wall_ms": ((base + last_t) if (base is not None and last_t) else None),
+            "retention": sampler.retention_info(),
+        }
+        if t_ms is not None:
+            out["t_ms"] = float(t_ms)
+            out["wall_ms"] = (base + float(t_ms)) if base is not None else None
+        if wall_ms is not None:
+            out["wall_ms"] = float(wall_ms)
+            out["t_ms"] = (float(wall_ms) - base) if base is not None else None
+        return out
+
+    def _sources_status(self) -> List[Dict[str, Any]]:
+        """逐源状态；单个源的后端自检出错只降级为“未连接”，不拖垮整个响应。"""
+        out: List[Dict[str, Any]] = []
+        for inst in (self.manager.sources.values()
+                     if getattr(self, "manager", None) else []):
+            try:
+                out.append(inst.status())
+            except Exception as exc:
+                out.append({"id": inst.id, "label": inst.label, "connected": False,
+                            "error": "%s: %s" % (type(exc).__name__, exc)})
+        return out
+
+    def status_snapshot(self) -> Dict[str, Any]:
+        """SSE 用的状态快照：由后台线程周期性生成，读侧零成本。
+
+        ``status_payload()`` 要读机型目录、探端口、拼 config，实测 19.6ms；
+        SSE 每秒对**每个客户端**调一次，多客户端时直接把 SSE 线程 CPU 吃满，
+        样本批次被挤到 1 秒才发一次（页面表现为卡顿/丢包）。这里返回最近
+        一份快照，只在没有快照时同步算一次兜底。
+        """
+        snap = getattr(self, "_status_snapshot", None)
+        if snap is not None:
+            return snap
+        snap = self.status_payload()
+        self._status_snapshot = snap
+        return snap
+
+    def _status_snapshot_loop(self) -> None:
+        """后台刷新状态快照（默认 1s）。异常只记日志，不中断循环。"""
+        while getattr(self, "running", False):
+            try:
+                self._status_snapshot = self.status_payload()
+                self._status_snapshot_at = time.monotonic()
+            except Exception as exc:
+                try:
+                    self.add_log("状态快照刷新失败: %s" % exc)
+                except Exception:
+                    pass
+            time.sleep(0.8)
+
     def status_payload(self) -> Dict[str, Any]:
         src = self.source
-        info = src.info() if src else {"kind": "none", "connected": False}
+        try:
+            info = src.info() if src else {"kind": "none", "connected": False}
+        except Exception as exc:
+            # 某个后端自身出错不能让 /api/status 与 SSE 一起 500：页面会整块
+            # 失去状态更新，看起来就像“连不上/掉线”。
+            info = {"kind": getattr(src, "kind", "?"), "connected": False,
+                    "error": "%s: %s" % (type(exc).__name__, exc)}
         meta = self.catalog.get("meta", {})
         return {
             "version": VERSION,
@@ -5252,10 +8185,8 @@ class App:
                        "rate": self.sampler.rate,
                        "signal_flags": self.signal_flags_snapshot(),
                        "primary": (self.manager.primary_id if getattr(self, "manager", None) else ""),
-                       "sources": ([s.status() for s in self.manager.sources.values()]
-                                   if getattr(self, "manager", None) else [])},
-            "sources": ([s.status() for s in self.manager.sources.values()]
-                        if getattr(self, "manager", None) else []),
+                       "sources": self._sources_status()},
+            "sources": self._sources_status(),
             "primary": (self.manager.primary_id if getattr(self, "manager", None) else ""),
             "fusion_rate": self.sampler.rate,
             # t_ms 是相对 sampler.epoch 的毫秒；加这个可还原墙钟时间
@@ -5269,11 +8200,20 @@ class App:
         }
 
     def _openocd_info(self) -> Dict[str, Any]:
+        """OpenOCD 路径信息。**缓存 10s**：status_payload 每秒被每个 SSE 客户端
+        调用，find_openocd 会扫文件系统（实测 8ms），不缓存会白烧 CPU。"""
+        now = time.monotonic()
+        cache = getattr(self, "_ocd_info_cache", None)
+        if cache is not None and now < cache[0]:
+            return dict(cache[1])
         paths = ocd.find_openocd(self.project, self.openocd_override)
         if paths is None:
-            return {"found": False}
-        return {"found": True, "exe": paths.exe, "iface": paths.iface,
-                "target": paths.target, "scripts": paths.scripts}
+            info = {"found": False}
+        else:
+            info = {"found": True, "exe": paths.exe, "iface": paths.iface,
+                    "target": paths.target, "scripts": paths.scripts}
+        self._ocd_info_cache = (now + 10.0, dict(info))
+        return info
 
     def openocd_configs(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """列出可选 interface/target cfg，供前端按源选择 OpenOCD 配置。"""
@@ -5729,6 +8669,21 @@ class App:
             "bits": len(entries) - nreg, "unmatched": unmatched}, "path": path}
 
     def write_value(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        # 浏览器带上它解锁时看到的会话；SSE 尚未报告重连也不能跨会话写入。
+        manager = getattr(self, "manager", None)
+        sid = str(payload.get("source") or "")
+        inst = manager.get(sid or manager.primary_id) if manager is not None else None
+        if inst is None:
+            if payload.get("session") is not None:
+                raise RuntimeError("输入源会话已变更，请重新解锁")
+            return self._write_value(payload)
+        with inst.lifecycle:
+            if (inst.recovering or inst.error
+                    or (payload.get("session") is not None and payload["session"] != inst.session)):
+                raise RuntimeError("输入源采集异常或会话已变更，请重新解锁")
+            return self._write_value(payload)
+
+    def _write_value(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         sid = str(payload.get("source") or "")
         src = None
         manager = getattr(self, "manager", None)
@@ -6019,8 +8974,29 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             return self._json({"ok": False, "error": str(exc)}, 500)
 
+    @staticmethod
+    def _import_connection(kind: str, field, prof: Dict[str, Any]) -> Dict[str, Any]:
+        """按 multipart 表单字段拼连接参数（attach/openocd 通用）。"""
+        conn: Dict[str, Any] = {}
+        if kind == "attach":
+            try:
+                port = int(field("port", "6666") or 6666)
+            except (TypeError, ValueError):
+                port = 6666
+            conn = {"host": field("host", "127.0.0.1") or "127.0.0.1", "port": port}
+        elif kind == "openocd":
+            for key in ("serial", "openocd", "target", "iface", "tcl_port"):
+                val = field(key)
+                if val:
+                    conn[key] = val
+            conn["arch"] = str((prof or {}).get("arch") or "cw32")
+        return conn
+
     def _import_source(self) -> None:
-        """新建一个输入源：AXF (+SVD/JSON) 非激活导入 profile，再绑定成源。"""
+        """新建一个输入源：AXF (+SVD/JSON) 非激活导入 profile，再绑定成源。
+
+        表单带 ``profile`` 时语义变为**覆盖该机型的 AXF/SVD**（不新建机型）。
+        """
         ctype = self.headers.get("Content-Type", "")
         if "multipart/form-data" not in ctype:
             return self._json({"ok": False, "error": "需要 multipart/form-data"}, 400)
@@ -6044,6 +9020,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": "新增信号源需要 AXF/ELF"}, 400)
         name = field("name")[:64]
         mcu = field("mcu")[:64]
+        target_profile = field("profile")[:64]
         kind = field("kind", "openocd").lower()
         if kind not in SOURCE_KINDS:
             kind = "openocd"
@@ -6051,30 +9028,65 @@ class Handler(BaseHTTPRequestHandler):
             rate = max(0.1, min(300.0, float(field("rate", "100") or 100)))
         except (TypeError, ValueError):
             rate = 100.0
+        # 指定了机型 = **覆盖该机型的 AXF/SVD**（用户点“更新 AXF”的语义），
+        # 不是新建机型。这样同一份/新编译的固件都能真正写回目标机型。
+        if target_profile:
+            try:
+                if profiles.read_profile(target_profile, self.app.profiles_root) is None:
+                    raise RuntimeError("未知机型: %s" % target_profile)
+                axf_path = self.app._save_import_file(axf[1], axf[0], "import.axf")
+                payload = {"profile": target_profile, "axf": axf_path}
+                if table and table[1]:
+                    tpath = self.app._save_import_file(table[1], table[0], "table.svd")
+                    ext = os.path.splitext(str(table[0] or ""))[1].lower()
+                    payload["table" if ext == ".json" else "svd"] = tpath
+                res = self.app.update_catalog_source(payload)
+                prof = res.get("profile") or profiles.summary(
+                    profiles.read_profile(target_profile, self.app.profiles_root),
+                    self.app.profiles_root)
+                added = self.app.manager.add_source({
+                    "label": name or str(prof.get("name") or target_profile),
+                    "kind": kind, "profile": target_profile, "rate": rate,
+                    "connection": self._import_connection(kind, field, prof),
+                })
+                out = dict(res)
+                out.update({
+                    "ok": True, "created": False, "updated_profile": True,
+                    "source": added.get("source"),
+                    "sources": added.get("sources"),
+                })
+                return self._json(out)
+            except Exception as exc:
+                return self._json({"ok": False, "error": "覆盖 AXF 失败: %s" % exc}, 500)
         try:
-            res = self.app.import_catalog(
-                axf[1], axf[0],
-                table_bytes=table[1] if table and table[1] else None,
-                table_name=table[0] if table else "",
-                target="new",
-                profile_name=name,
-                mcu=mcu,
-                activate=False,
-            )
-            prof = res.get("profile") or {}
-            pid = str(prof.get("id") or "")
+            # 同一份 AXF 已经是某个机型的来源时，不再建“xxx-2”重复机型，
+            # 直接复用那个机型（机型资料、通道选择、调试参数都还在）。
+            existing = self.app._find_profile_by_axf_bytes(axf[1])
+            if existing is not None:
+                pid = str(existing.get("id") or "")
+                prof = profiles.summary(existing, self.app.profiles_root)
+                res = {
+                    "ok": True, "created": False, "reused_profile": True,
+                    "profile": prof, "profiles": self.app.profiles_payload(),
+                    "catalog": profiles.load_catalog(pid, self.app.profiles_root) or {},
+                    "config": {}, "config_saved_at": "", "was_connected": False,
+                    "counts": dict(existing.get("counts") or {}),
+                }
+            else:
+                res = self.app.import_catalog(
+                    axf[1], axf[0],
+                    table_bytes=table[1] if table and table[1] else None,
+                    table_name=table[0] if table else "",
+                    target="new",
+                    profile_name=name,
+                    mcu=mcu,
+                    activate=False,
+                )
+                prof = res.get("profile") or {}
+                pid = str(prof.get("id") or "")
             if not pid:
                 raise RuntimeError("导入 profile 失败")
-            conn = {}
-            if kind == "attach":
-                conn = {"host": field("host", "127.0.0.1") or "127.0.0.1",
-                        "port": int(field("port", "6666") or 6666)}
-            elif kind == "openocd":
-                for key in ("serial", "openocd", "target", "iface", "tcl_port"):
-                    val = field(key)
-                    if val:
-                        conn[key] = val
-                conn["arch"] = str(prof.get("arch") or "cw32")
+            conn = self._import_connection(kind, field, prof)
             added = self.app.manager.add_source({
                 "label": name or str(prof.get("name") or pid),
                 "kind": kind, "profile": pid, "rate": rate, "connection": conn,
@@ -6188,6 +9200,13 @@ class Handler(BaseHTTPRequestHandler):
                 }))
             if path == "/api/profiles":
                 return self._json(self.app.profiles_payload())
+            if path == "/api/machines":
+                # 机型目录 + 绑定关系（机型 ↔ 调试器），不改变任何状态
+                return self._json(self.app.machines_payload())
+            if path == "/api/debuggers":
+                return self._json(self.app.manager.debuggers_payload())
+            if path == "/api/mcus":
+                return self._json(self.app.manager.mcus_payload())
             if path == "/api/profiles/config":
                 qs = parse_qs(urlparse(self.path).query)
                 try:
@@ -6277,8 +9296,71 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     timeout = 20.0
                 return self._json(self.app.sampler.history_after(after, limit, timeout))
+            if path == "/api/time":
+                # 页面上的 t=xxx 就是 /api/history 的 t_ms；这里给出与墙钟的双向换算
+                qs = parse_qs(urlparse(self.path).query)
+                def _tnum(name):
+                    raw = (qs.get(name) or [""])[0]
+                    try:
+                        return float(raw) if raw != "" else None
+                    except (TypeError, ValueError):
+                        return None
+                t_in = _tnum("t")
+                if t_in is None:
+                    t_in = _tnum("t_ms")
+                wall_in = _tnum("wall")
+                if wall_in is None:
+                    wall_in = _tnum("wall_ms")
+                return self._json(self.app.time_payload(t_in, wall_in))
             if path == "/api/history":
                 qs = parse_qs(urlparse(self.path).query)
+
+                def _hnum(*names):
+                    for name in names:
+                        raw = (qs.get(name) or [""])[0]
+                        if raw == "":
+                            continue
+                        try:
+                            return float(raw)
+                        except (TypeError, ValueError):
+                            continue
+                    return None
+
+                # ---- 统一窗口读取（推荐）--------------------------------
+                # start/end        运行时间轴 t_ms（相对本次启动）
+                # wall_start/end   现实时间轴（epoch 毫秒）
+                # max_points       仅抽稀上限，不缩窗口（limit 也接受）
+                window = any(qs.get(k) for k in
+                             ("start", "end", "from", "to",
+                              "wall_start", "wall_end", "wall_from", "wall_to"))
+                if window:
+                    t0 = _hnum("start", "from")
+                    t1 = _hnum("end", "to")
+                    w0 = _hnum("wall_start", "wall_from")
+                    w1 = _hnum("wall_end", "wall_to")
+                    base = self.app.wall_start_ms()
+                    if (w0 is not None or w1 is not None):
+                        if base is None:
+                            return self._json(
+                                {"ok": False, "error": "服务端暂无可用的墙钟起点"}, 400)
+                        if w0 is not None:
+                            t0 = w0 - base
+                        if w1 is not None:
+                            t1 = w1 - base
+                    raw_max = _hnum("max_points", "limit")
+                    try:
+                        budget = int(raw_max) if raw_max else HISTORY_POINTS
+                    except (TypeError, ValueError):
+                        budget = HISTORY_POINTS
+                    res = self.app.sampler.history_between(t0, t1, budget)
+                    res["wall_start_ms"] = base
+                    res["requested"] = {
+                        "start": t0, "end": t1,
+                        "wall_start": (base + t0) if (base is not None and t0 is not None) else None,
+                        "wall_end": (base + t1) if (base is not None and t1 is not None) else None,
+                    }
+                    return self._json(res)
+
                 if "before" in qs or "limit" in qs:
                     before = None
                     if qs.get("before"):
@@ -6295,16 +9377,19 @@ class Handler(BaseHTTPRequestHandler):
                     seconds = float((qs.get("seconds") or ["60"])[0])
                 except ValueError:
                     seconds = 60.0
-                samples = self.app.sampler.history_snapshot(seconds)
-                return self._json({
-                    "samples": samples,
-                    "last_t": self.app.sampler.last_t,
-                    "generation": self.app.sampler.generation,
-                    "run_id": self.app.sampler.epoch,
-                    "signals": self.app.sampler._signals_meta(),
-                    "oldest": samples[0][0] if samples else None,
-                    "latest": samples[-1][0] if samples else None,
-                })
+                raw_max = _hnum("max_points")
+                try:
+                    budget = int(raw_max) if raw_max else HISTORY_POINTS
+                except (TypeError, ValueError):
+                    budget = HISTORY_POINTS
+                base = self.app.wall_start_ms()
+                latest = self.app.sampler.last_t
+                res = self.app.sampler.history_between(
+                    latest - max(1.0, seconds) * 1000.0, latest, budget)
+                res["wall_start_ms"] = base
+                res["last_t"] = latest
+                res["requested"] = {"seconds": seconds}
+                return self._json(res)
             if path == "/api/record-cache":
                 qs = parse_qs(urlparse(self.path).query)
                 sid = (qs.get("session") or [""])[0]
@@ -6370,6 +9455,20 @@ class Handler(BaseHTTPRequestHandler):
                 parts = path.strip("/").split("/")
                 if len(parts) == 3:
                     return self._json(self.app.manager.remove_source(parts[2]))
+            if path.startswith("/api/mcus/"):
+                mid = unquote(path[len("/api/mcus/"):].strip("/"))
+                if mid:
+                    try:
+                        return self._json(self.app.manager.remove_mcu(mid))
+                    except RuntimeError as exc:
+                        return self._json({"ok": False, "error": str(exc)}, 400)
+            if path.startswith("/api/debuggers/"):
+                did = unquote(path[len("/api/debuggers/"):].strip("/"))
+                if did:
+                    try:
+                        return self._json(self.app.manager.remove_debugger(did))
+                    except RuntimeError as exc:
+                        return self._json({"ok": False, "error": str(exc)}, 400)
             return self._json({"ok": False, "error": "unknown api"}, 404)
         except Exception as exc:
             return self._json({"ok": False, "error": str(exc)}, 500)
@@ -6377,7 +9476,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         payload = {} if path in ("/api/catalog/import", "/api/catalog/registers",
-                                 "/api/sources/import") else self._read_json()
+                                 "/api/sources/import",
+                                 "/api/mcus/upload",
+                                 "/api/catalog/table/upload") else self._read_json()
         try:
             if path == "/api/catalog/import":
                 return self._import_catalog()
@@ -6406,6 +9507,12 @@ class Handler(BaseHTTPRequestHandler):
                         return self._json(self.app.manager.connect_source(sid, payload))
                     if action == "disconnect":
                         return self._json(self.app.manager.disconnect_source(sid))
+                    if action == "params":
+                        # 只改调试参数（探针/端点/launch/速率），不动机型符号
+                        return self._json(self.app.manager.apply_debug_params(sid, payload))
+                    if action == "service":
+                        # 手动启动/停止桥服务（CH906A 等 launch 配置）
+                        return self._json(self.app.manager.service_control(sid, payload))
                     if action == "config":
                         payload = dict(payload or {})
                         payload.setdefault("sources", [{"id": sid, "rate": payload.get("rate")}])
@@ -6517,6 +9624,115 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(res)
             if path == "/api/profiles/switch":
                 return self._json(self.app.switch_profile(payload.get("id")))
+            if path == "/api/profiles/params":
+                # 只改机型属性（arch / target / interface / mcu），不重建符号、不重连
+                return self._json(self.app.update_machine_params(payload))
+            if path == "/api/catalog/table/upload":
+                ctype = self.headers.get("Content-Type", "")
+                if "multipart/form-data" not in ctype:
+                    return self._json({"ok": False, "error": "需要 multipart/form-data"}, 400)
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = 0
+                if length <= 0 or length > 32 * 1024 * 1024:
+                    return self._json({"ok": False, "error": "文件为空或超过 32MB"}, 400)
+                files = parse_multipart(self.rfile.read(length), ctype)
+                item = files.get("file") or files.get("table") or files.get("svd")
+                if not item or not item[1]:
+                    return self._json({"ok": False, "error": "请选择 SVD/JSON 文件"}, 400)
+                try:
+                    saved = self.app._save_import_file(item[1], item[0], "registers.svd")
+                    return self._json({"ok": True, "path": saved,
+                                       "name": os.path.basename(saved)})
+                except Exception as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 500)
+            if path == "/api/catalog/preview":
+                try:
+                    return self._json(self.app.preview_catalog(payload))
+                except RuntimeError as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 400)
+            if path == "/api/catalog/table":
+                try:
+                    return self._json(self.app.apply_register_table(payload))
+                except RuntimeError as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 400)
+            if path == "/api/mcus/upload":
+                ctype = self.headers.get("Content-Type", "")
+                if "multipart/form-data" not in ctype:
+                    return self._json({"ok": False, "error": "需要 multipart/form-data"}, 400)
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = 0
+                if length <= 0 or length > 32 * 1024 * 1024:
+                    return self._json({"ok": False, "error": "文件为空或超过 32MB"}, 400)
+                files = parse_multipart(self.rfile.read(length), ctype)
+                item = files.get("file") or files.get("svd") or files.get("table")
+                if not item or not item[1]:
+                    return self._json({"ok": False, "error": "请选择 SVD/JSON 文件"}, 400)
+                try:
+                    saved = self.app._save_import_file(
+                        item[1], item[0], "registers.svd")
+                    return self._json({"ok": True, "path": saved,
+                                       "name": os.path.basename(saved)})
+                except Exception as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 500)
+            if path == "/api/mcus":
+                try:
+                    return self._json(self.app.manager.save_mcu(payload))
+                except RuntimeError as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 400)
+            if path.startswith("/api/mcus/"):
+                parts = path.strip("/").split("/")
+                if len(parts) >= 4 and parts[3] == "apply":
+                    try:
+                        body = payload or {}
+                        return self._json(self.app.manager.apply_mcu(
+                            str(body.get("profile") or ""), unquote(parts[2])))
+                    except RuntimeError as exc:
+                        return self._json({"ok": False, "error": str(exc)}, 400)
+                return self._json({"ok": False, "error": "unknown mcu action"}, 404)
+            if path == "/api/debuggers":
+                try:
+                    return self._json(self.app.manager.save_debugger(payload))
+                except RuntimeError as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 400)
+            if path.startswith("/api/debuggers/"):
+                parts = path.strip("/").split("/")
+                if len(parts) >= 4 and parts[3] == "test":
+                    try:
+                        return self._json(self.app.manager.test_debugger(
+                            unquote(parts[2])))
+                    except RuntimeError as exc:
+                        return self._json({"ok": False, "error": str(exc)}, 400)
+                if len(parts) >= 4 and parts[3] in ("delete", "remove"):
+                    try:
+                        return self._json(self.app.manager.remove_debugger(
+                            unquote(parts[2])))
+                    except RuntimeError as exc:
+                        return self._json({"ok": False, "error": str(exc)}, 400)
+                return self._json({"ok": False, "error": "unknown debugger action"}, 404)
+            if path.startswith("/api/machines/"):
+                parts = path.strip("/").split("/")
+                # /api/machines/<id>/<action>
+                if len(parts) >= 4:
+                    pid = parts[2]
+                    action = parts[3]
+                    if action == "bind":
+                        if payload.get("debugger"):
+                            return self._json(self.app.manager.bind_machine_to_debugger(
+                                pid, str(payload.get("debugger"))))
+                        return self._json(self.app.manager.bind_machine(pid, payload))
+                    if action == "unbind":
+                        return self._json(self.app.manager.unbind_machine(
+                            pid, payload.get("source") or payload.get("id") or ""))
+                    if action in ("symbols", "axf"):
+                        body = dict(payload or {})
+                        body["profile"] = pid
+                        return self._json(self.app.update_catalog_source(body))
+                    return self._json({"ok": False, "error": "unknown machine action"}, 404)
+                return self._json({"ok": False, "error": "unknown machine api"}, 404)
             if path == "/api/profiles/create":
                 return self._json(self.app.create_profile(payload))
             if path == "/api/profiles/config":
@@ -6608,7 +9824,7 @@ class Handler(BaseHTTPRequestHandler):
                 except queue.Empty:
                     now = time.monotonic()
                     if now - last_status >= 1.0:
-                        self._sse_send({"type": "status", "status": app.status_payload()})
+                        self._sse_send({"type": "status", "status": app.status_snapshot()})
                         last_status = now
                     if now - last_ping >= 15.0:
                         self.wfile.write(b": ping\n\n")
@@ -6638,7 +9854,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._sse_send({"type": "s", "b": samples})
                 now = time.monotonic()
                 if now - last_status >= 1.0:
-                    self._sse_send({"type": "status", "status": app.status_payload()})
+                    self._sse_send({"type": "status", "status": app.status_snapshot()})
                     last_status = now
                 if now - last_ping >= 15.0:
                     self.wfile.write(b": ping\n\n")
@@ -6716,6 +9932,9 @@ def parse_args(argv: Optional[Sequence[str]] = None):
                     help="启动后自动连接仿真源（演示用；普通启动不要加）")
     ap.add_argument("--open", action="store_true", help="启动后打开浏览器")
     ap.add_argument("--rate", type=float, default=100.0, help="默认采样率 Hz")
+    ap.add_argument("--history-points", type=int, default=40000,
+                    help="内存历史环形缓冲点数（默认 40000；200 Hz 下约 200 秒，"
+                         "更早的数据看录制缓存）")
     ap.add_argument("--record-cache-dir", default=os.path.join(HERE, ".record-cache"),
                     help="服务端分块压缩录制缓存目录（默认 ./.record-cache）")
     ap.add_argument("--record-cache-limit-mb", type=int, default=4096,
@@ -6840,6 +10059,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pass
     args = parse_args(argv)
     set_windows_timer_resolution(True)
+    # 采样线程要 5ms 一次；默认 5ms 的 GIL 切换粒度会被重请求（截图/大历史）
+    # 整段占住，SWD 传输跟着劣化。调到 1ms，让采样线程及时拿到 CPU。
+    try:
+        sys.setswitchinterval(0.001)
+    except Exception:
+        pass
     app = App(args)
 
     server = None
@@ -6947,6 +10172,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                      daemon=True).start()
 
     app.sampler.start()
+    # SSE 每秒给每个客户端发 status；由后台线程刷新快照，避免把拼装开销
+    # （机型目录/端口探测/config）摊到 SSE 线程上挤掉样本批次。
+    threading.Thread(target=app._status_snapshot_loop,
+                     name="motor-scope-status-snapshot", daemon=True).start()
 
     if lan_server is not None:
         threading.Thread(target=lan_server.serve_forever,

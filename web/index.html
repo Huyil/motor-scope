@@ -25,14 +25,6 @@
       </div>
     </div>
 
-    <div id="connPill" class="conn-pill clickable" role="button" tabindex="0"
-         title="点击切换调试器 / 接口">
-      <span class="dot"></span>
-      <span id="connText">未连接</span>
-      <span id="connDev" class="conn-dev" hidden></span>
-      <span id="connRate" class="sep">-- Hz</span>
-    </div>
-
     <div class="top-actions" id="topActions">
       <button id="btnSyncServer" class="btn" title="从服务器同步当前采样配置、历史和缓存（只读，不覆盖服务器）" aria-label="从服务器同步">
         <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 21h16"/></svg>
@@ -43,9 +35,9 @@
         <svg viewBox="0 0 24 24" class="ico-play hidden"><path d="M8 5l12 7-12 7z"/></svg>
         <span class="btn-label">暂停</span>
       </button>
-      <button id="btnAddSource" class="btn" title="新增信号源" aria-label="新增信号">
-        <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
-        <span class="btn-label">新增源</span>
+      <button id="btnDebugger" class="btn" title="调试器：配置探针 / IP 端口，并管理机型绑定" aria-label="调试器">
+        <svg viewBox="0 0 24 24"><path d="M9 7V4a3 3 0 0 1 6 0v3"/><rect x="5" y="7" width="14" height="12" rx="2"/><path d="M9 12h6M9 16h6"/></svg>
+        <span class="btn-label">调试器</span>
       </button>
       <button id="btnChart" class="btn" title="显示 / 隐藏波形分区" aria-label="波形" aria-pressed="true">
         <svg viewBox="0 0 24 24"><path d="M3 15h4l2-7 3 11 2.5-8 2 4H21"/></svg>
@@ -59,14 +51,14 @@
         <svg viewBox="0 0 24 24"><path d="M4 18V9m5 9V5m5 13v-6m5 6V8"/></svg>
         <span class="btn-label">分析</span>
       </button>
+      <button id="btnCh906a" class="btn svc" title="CH906A 桥服务" aria-label="CH906A 服务" hidden>
+        <svg viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.3 6.5a8 8 0 1 0 11.4 0"/></svg>
+        <span class="btn-label">CH906A</span>
+      </button>
       <button id="btnRecord" class="btn" title="采样 / 录制 / 导出" aria-label="录制">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/></svg>
         <span class="btn-label">录制</span>
       </button>
-      <div id="rateMini" class="rate-mini" title="采样率 / 已录点数">
-        <b id="rateMiniHz">--</b><span>Hz</span>
-        <em id="rateMiniPts">-- 点</em>
-      </div>
       <button id="btnSidebar" class="btn only-mobile" title="信号列表" aria-label="信号列表">
         <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
       </button>
@@ -119,46 +111,105 @@
       <section class="float-panel" id="panelProject" data-panel="project" hidden>
         <div class="fp-head"><b>机型配置</b><span class="badge" id="profileBadge">机型</span><button class="fp-x" data-panel-close="project" title="关闭">×</button></div>
         <div class="fp-body">
-          <h4 class="fp-h4">机型（符号 + 芯片 + 连接）</h4>
-          <div id="machineList" class="machine-grid"></div>
-          <div class="row2" style="margin-top:8px">
-            <button id="btnProfileNew" class="btn primary">新建机型…</button>
-            <button id="btnProfileCopy" class="btn">复制当前机型</button>
-          </div>
-          <div class="row2" style="margin-top:6px">
-            <button id="btnProfileBuild" class="btn">重建当前机型符号</button>
-            <button id="btnProfileSave" class="btn">保存配置</button>
-          </div>
-          <p class="hint" id="profileState">自动保存到 profiles/&lt;机型&gt;/config.json</p>
-          <div class="fp-sep"></div>
-          <h4 class="fp-h4">配置快照（当前机型）</h4>
-          <div class="row2">
-            <button id="btnProjectExport" class="btn">导出 JSON</button>
-            <button id="btnProjectImport" class="btn">导入 JSON</button>
-          </div>
-          <input id="projectFile" type="file" accept=".json,application/json" hidden>
-          <p class="hint" id="projectState">自动保存到浏览器 localStorage</p>
-          <div class="fp-sep"></div>
-          <h4 class="fp-h4">符号与芯片</h4>
-          <div class="field">
-            <label>芯片型号（寄存器模板）</label>
-            <div class="row2">
-              <select id="mcuSel"></select>
-              <button id="btnChipProbe" class="btn">重新识别</button>
+          <div class="machine-split">
+            <div class="machine-left">
+              <div class="dbg-list-head"><span>机型</span><span class="badge" id="profileBadge2">—</span></div>
+              <div id="machineList" class="machine-list"></div>
+              <div class="row2" style="margin-top:6px">
+                <button id="btnProfileNew" class="btn primary">新建…</button>
+                <button id="btnProfileCopy" class="btn">复制</button>
+              </div>
+              <p class="hint" id="profileState">自动保存到 profiles/&lt;机型&gt;/config.json</p>
+            </div>
+            <div class="machine-right">
+              <h4 class="fp-h4">机型配置</h4>
+              <p class="hint">机型 = MCU 型号 + AXF + 绑定的调试器；SVD/寄存器表可选。调试器参数在顶栏「调试器」里改。</p>
+              <div class="field">
+                <label>调试器绑定（机型 ↔ 调试器）</label>
+                <select id="machineBindSel"></select>
+                <div class="row2" style="margin-top:6px">
+                  <button id="btnMachineBind" class="btn primary">绑定所选调试器</button>
+                  <button id="btnMachineUnbind" class="btn">解除绑定</button>
+                </div>
+                <button id="btnMachineParams" class="btn" type="button" style="width:100%;margin-top:6px" title="接口 / 序列号 / 速率属于调试器；target cfg 属于机型">编辑调试器（接口 / 序列号 / 速率）…</button>
+                <p class="hint" id="machineBindHint">绑定只改“机型 ↔ 调试器”的联系，不重建页面、不重连调试器。</p>
+              </div>
+              <div class="row2" style="margin-top:6px">
+                <button id="btnProfileBuild" class="btn">重建当前机型符号</button>
+                <button id="btnProfileSave" class="btn">保存配置</button>
+              </div>
+              <div class="fp-sep"></div>
+              <h4 class="fp-h4">配置快照（当前机型）</h4>
+              <div class="row2">
+                <button id="btnProjectExport" class="btn">导出 JSON</button>
+                <button id="btnProjectImport" class="btn">导入 JSON</button>
+              </div>
+              <input id="projectFile" type="file" accept=".json,application/json" hidden>
+              <p class="hint" id="projectState">自动保存到浏览器 localStorage</p>
+              <div class="fp-sep"></div>
+              <h4 class="fp-h4">符号与芯片（AXF / 架构 / target / MCU）</h4>
+              <div class="field">
+                <label>目标架构</label>
+                <div class="seg" id="archSeg">
+                  <button data-arch="cw32" class="active">ARM · Cortex-M</button>
+                  <button data-arch="riscv">RISC-V</button>
+                </div>
+              </div>
+              <div class="field">
+                <label>目标配置 target cfg</label>
+                <div class="row2">
+                  <select id="inpMachineTarget"><option value="">自动（按 MCU 型号推断）</option></select>
+                  <button id="btnMachineTargetRefresh" class="mini" type="button" title="重新扫描 OpenOCD target 配置">刷新</button>
+                </div>
+                <p class="hint">target 属于机型；同一机型绑定多颗调试器时共用这份 cfg。</p>
+              </div>
+              <div class="field">
+                <label>芯片型号（寄存器模板）</label>
+                <div class="row2">
+                  <select id="mcuSel"></select>
+                  <button id="btnChipProbe" class="btn">重新识别</button>
+                </div>
+              </div>
+              <div class="field">
+                <label>从 MCU 型号库套用（SVD / 外设表 + target cfg）</label>
+                <div class="row2">
+                  <select id="machineMcuModel"><option value="">选择型号…</option></select>
+                  <button id="btnMachineMcuApply" class="btn" type="button" title="把型号库里的 SVD/target 套到当前机型">套用</button>
+                </div>
+                <p class="hint">型号库在顶栏「调试器」左栏维护；机型只引用型号。</p>
+              </div>
+              <div id="chipWarn" class="chip-warn hidden"></div>
+              <div id="chipInfo" class="hint">连接后自动读取芯片 ID；也可以手动选型号。</div>
+              <div class="field">
+                <label>AXF / JSON（上传文件，复制到后台 imports/ 后应用到当前机型）</label>
+                <div class="row2">
+                  <button id="btnAxfUpload" class="btn primary" type="button">选择 AXF / JSON…</button>
+                  <span class="hint" id="axfUploadMeta" style="margin-left:auto"></span>
+                </div>
+                <input id="axfUploadFile" type="file" accept=".axf,.elf,.json" hidden>
+                <p class="hint">AXF/ELF 更新变量与地址（会重建符号表）；JSON 作为寄存器表补外设。上传后直接生效。</p>
+              </div>
+              <div class="fp-sep"></div>
+              <h4 class="fp-h4">寄存器表 / 外设（SVD / JSON，独立于 AXF）</h4>
+              <div class="field">
+                <label>上传 SVD / JSON（每次上传都会复制到后台 imports/，不引用外部路径）</label>
+                <div class="row2">
+                  <button id="btnRegTableUpload" class="btn primary" type="button">上传寄存器表…</button>
+                  <span class="hint" id="regTableMeta" style="margin-left:auto"></span>
+                </div>
+                <p class="hint">只替换“外设”页；AXF 变量/地址保持不变。AXF 变化检测与「从当前 AXF 重新生成」照旧。</p>
+              </div>
+              <input id="regTableFile" type="file" accept=".svd,.json" hidden>
+              <div class="fp-sep"></div>
+              <h4 class="fp-h4">寄存器说明（描述 JSON，可选）</h4>
+              <div class="field" style="margin-top:6px"><label>寄存器信息（.json，描述）</label><input id="regInfoFile" type="file" accept=".json,application/json"></div>
+              <button id="btnImportRegInfo" class="btn" type="button" style="width:100%;margin-top:6px">导入寄存器说明</button>
+              <div class="row2" style="margin-top:8px">
+                <button id="btnReloadCatalog" class="btn">从当前 AXF 重新生成</button>
+              </div>
+              <p class="hint" id="catalogMeta"></p>
             </div>
           </div>
-          <div id="chipWarn" class="chip-warn hidden"></div>
-          <div id="chipInfo" class="hint">连接后自动读取芯片 ID；也可以手动选型号。</div>
-          <div class="axf-import">
-            <button id="btnImportVars" class="btn primary" type="button" style="width:100%">导入 AXF / SVD…</button>
-            <div class="field" style="margin-top:10px"><label>寄存器信息（.json，描述）</label><input id="regInfoFile" type="file" accept=".json,application/json"></div>
-            <button id="btnImportRegInfo" class="btn" type="button" style="width:100%;margin-top:6px">导入寄存器信息</button>
-            <p class="hint">AXF/ELF 提供变量与地址，SVD 提供寄存器表；导入时可选择“新建机型”或“更新当前机型”。只选 SVD 时可单独替换当前机型的寄存器表。寄存器信息按当前型号保存，与这两者独立。</p>
-          </div>
-          <div class="row2" style="margin-top:8px">
-            <button id="btnReloadCatalog" class="btn">从当前 AXF 重新生成</button>
-          </div>
-          <p class="hint" id="catalogMeta"></p>
         </div>
       </section>
 
@@ -211,59 +262,132 @@
       </section>
 
       <section class="float-panel" id="panelSource" data-panel="source" hidden>
-        <div class="fp-head"><b>当前源连接</b><button class="fp-x" data-panel-close="source" title="关闭">×</button></div>
+        <div class="fp-head"><b>调试器</b><span class="badge" id="dbgBadge">0</span><button class="fp-x" data-panel-close="source" title="关闭">×</button></div>
         <div class="fp-body">
-          <p class="hint">这里只配置当前选中源的连接；新增输入源请点顶部“新增信号”。</p>
-          <div class="field">
-            <label>目标架构</label>
-            <div class="seg" id="archSeg">
-              <button data-arch="cw32" class="active">ARM · Cortex-M</button>
-              <button data-arch="riscv">RISC-V</button>
+          <p class="hint">调试器是独立一层：一颗探针（serial / interface）或一个 IP:TCL 端口。
+            机型只能绑定调试器，不能直接改调试器参数；target cfg / SVD 属于机型。</p>
+          <div class="dbg-split">
+            <div class="dbg-left">
+              <div class="dbg-list-head">
+                <span>调试器</span>
+                <button id="btnDbgRefreshAll" class="mini" type="button" title="刷新列表/在线状态">刷新</button>
+              </div>
+              <div id="dbgList" class="dbg-list"></div>
+              <button id="btnDbgNew" class="btn primary" type="button" style="width:100%;margin-top:6px">+ 新增调试器</button>
+              <div class="dbg-list-head" style="margin-top:12px">
+                <span>MCU 型号</span>
+                <button id="btnMcuRefresh" class="mini" type="button" title="刷新型号库">刷新</button>
+              </div>
+              <div id="mcuList" class="dbg-list mcu-list"></div>
+              <button id="btnMcuNew" class="btn" type="button" style="width:100%;margin-top:6px">+ 新增 MCU 型号</button>
+            </div>
+            <div class="dbg-right">
+            <div id="dbgEditor">
+              <h4 class="fp-h4" id="dbgEditTitle">新增调试器</h4>
+              <div class="field">
+                <label>名称</label>
+                <input id="dbgLabel" type="text" placeholder="如：主探针 / CH906A 桥">
+              </div>
+              <div class="field">
+                <label>接入方式（列表里不区分，都是同一类调试器）</label>
+                <select id="dbgKind">
+                  <option value="openocd">OpenOCD · SWD（HID 探针）</option>
+                  <option value="attach">IP / TCL 端点（桥、示波器、远程 OpenOCD）</option>
+                  <option value="sim">仿真</option>
+                </select>
+              </div>
+              <div id="dbgOpenocdFields">
+                <div class="field">
+                  <label>探针序列号（serial）</label>
+                  <select id="dbgSerial"><option value="">自动（OpenOCD 自选）</option></select>
+                </div>
+                <div class="field">
+                  <label>接口配置 interface</label>
+                  <div class="row2">
+                    <select id="inpIface"><option value="">自动（cmsis-dap）</option></select>
+                    <button id="btnOcdRefresh" class="mini" type="button" title="重新扫描 OpenOCD 配置">刷新</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label>OpenOCD 发行版（留空 = tools/openocd）</label>
+                  <input id="inpOcd" type="text" placeholder="留空则只在工程 tools/ 下查找">
+                </div>
+              </div>
+              <div id="dbgAttachFields" class="hidden">
+                <div class="field">
+                  <label>IP / 主机</label>
+                  <input id="inpAttachHost" type="text" placeholder="127.0.0.1">
+                </div>
+                <div class="field">
+                  <label>TCP 端口（TCL / feed）</label>
+                  <input id="inpAttachPort" type="number" placeholder="6767">
+                </div>
+              </div>
+              <div class="row2" style="margin-top:8px">
+                <button id="btnDbgSave" class="btn primary" type="button">保存调试器</button>
+                <button id="btnDbgTest" class="btn" type="button" title="只探测端点/探针是否就绪，不建立采样">测试</button>
+                <button id="btnDbgDelete" class="btn danger" type="button">删除</button>
+              </div>
+              <div class="field" style="margin-top:8px">
+                <label>这颗调试器的读取频率 (Hz)</label>
+                <div class="row2">
+                  <input id="dbgRate" type="number" min="0.1" max="300" step="1" placeholder="如 200">
+                  <button id="btnDbgRateApply" class="mini" type="button" title="只改这颗调试器的读取频率，立即生效">应用</button>
+                </div>
+                <p class="hint">每颗调试器独立；不等同于顶栏“频率”（那是融合采样率）。在机型配置里也能改。</p>
+              </div>
+              <div class="dbg-bound-box" id="dbgBound">未绑定机型</div>
+              <div class="row2" style="margin-top:8px">
+                <button id="btnDoConnect" class="btn primary">连接</button>
+                <button id="btnDisconnect" class="btn">断开</button>
+              </div>
+              <p class="hint" id="srcHint"></p>
+              <div class="chip-line" id="chipLine">芯片：未识别</div>
+
+            </div>
+            <div id="mcuEditor" class="hidden">
+              <h4 class="fp-h4" id="mcuEditTitle">新增 MCU 型号</h4>
+              <p class="hint">型号库保存 SVD / 外设 JSON 和 OpenOCD target cfg；机型只要选型号，
+                再配 AXF 和调试器即可读取。</p>
+              <div class="field">
+                <label>MCU 型号</label>
+                <input id="mcuName" type="text" placeholder="如 LKS32MC07x / N32G003">
+              </div>
+              <div class="field">
+                <label>目标架构</label>
+                <div class="seg" id="mcuArchSeg">
+                  <button type="button" data-arch="cw32" class="active">ARM · Cortex-M</button>
+                  <button type="button" data-arch="riscv">RISC-V</button>
+                </div>
+              </div>
+              <div class="field">
+                <label>SVD / 外设 JSON 路径</label>
+                <div class="row2">
+                  <input id="mcuSvd" type="text" placeholder="D:\...\LKS32MC07x.svd 或 registers.json">
+                  <button id="btnMcuSvdFile" class="mini" type="button">选择…</button>
+                </div>
+                <input id="mcuSvdUpload" type="file" accept=".svd,.json" hidden>
+              </div>
+              <div class="field">
+                <label>OpenOCD target cfg</label>
+                <div class="row2">
+                  <select id="mcuTarget"><option value="">自动（按 MCU 推断）</option></select>
+                  <button id="btnMcuTargetRefresh" class="mini" type="button" title="重新扫描 target 配置">刷新</button>
+                </div>
+              </div>
+              <div class="field">
+                <label>备注（可选）</label>
+                <input id="mcuNote" type="text" placeholder="flash/RAM 范围、勘误等">
+              </div>
+              <div class="row2" style="margin-top:8px">
+                <button id="btnMcuSave" class="btn primary" type="button">保存型号</button>
+                <button id="btnMcuApply" class="btn" type="button">应用到当前机型</button>
+                <button id="btnMcuDelete" class="btn danger" type="button">删除</button>
+              </div>
+              <div class="dbg-bound-box" id="mcuUsed">未被机型使用</div>
+            </div>
             </div>
           </div>
-          <div class="seg" id="srcSeg">
-        <button data-mode="openocd" class="active">OpenOCD</button>
-        <button data-mode="attach">附加 TCL</button>
-        <button data-mode="sim">仿真</button>
-      </div>
-      <div class="field" id="fieldOpenocd">
-        <label>OpenOCD 根目录（留空 = 自动用 tools/openocd）</label>
-        <input id="inpOcd" type="text" placeholder="留空则只在工程 tools/ 下查找，或填自定义路径">
-      </div>
-      <div class="field" id="fieldOcdIface">
-        <label>接口配置 interface</label>
-        <div class="row2">
-          <select id="inpIface"><option value="">跟随机型 / 自动</option></select>
-          <button id="btnOcdRefresh" class="mini" type="button" title="重新扫描 OpenOCD 配置">刷新</button>
-        </div>
-      </div>
-      <div class="field" id="fieldOcdTarget">
-        <label>目标配置 target</label>
-        <select id="inpTarget"><option value="">跟随机型 / 自动</option></select>
-      </div>
-      <p class="hint" id="ocdCfgHint">可以选不同 OpenOCD 发行版、interface 和 target cfg；留空则跟随机型设置。</p>
-      <div class="field hidden" id="fieldAttach">
-        <label>已有 TCL 端口</label>
-        <div class="row2">
-          <input id="inpAttachHost" type="text" value="127.0.0.1">
-          <input id="inpAttachPort" type="number" value="6666">
-        </div>
-      </div>
-      <div class="row2">
-        <button id="btnDoConnect" class="btn primary">连接</button>
-        <button id="btnDisconnect" class="btn">断开</button>
-      </div>
-      <p class="hint" id="srcHint">启动 openocd.exe（tcl_port 自动选空闲端口），连接后读芯片 ID 自动识别型号。</p>
-      <div class="chip-line" id="chipLine">芯片：未识别</div>
-      <div class="fp-sep"></div>
-      <div class="field">
-        <label style="display:flex;align-items:center;gap:6px">
-          <span>已连接的调试器</span>
-          <button id="btnUsbRefresh" class="mini" type="button" style="margin-left:auto;cursor:pointer" title="重新枚举 USB 设备">刷新</button>
-        </label>
-        <div id="usbDevList" class="usb-dev-list"><span class="usb-dev-empty">正在检测…</span></div>
-        <p class="hint" id="usbDevHint" style="margin-top:6px">同款多设备靠 USB 序列号区分；点击选中后点“连接”切换。</p>
-      </div>
         </div>
       </section>
 
@@ -276,13 +400,13 @@
             <label>工程（机型）</label>
             <select id="srcAddProfile"></select>
           </div>
-          <p class="hint" id="srcAddProfileHint">选中工程后点“新增信号”会忽略下面所有填项，直接按该工程新建信号源；要配调试器 / AXF / 序列号，请用“新增并连接”。</p>
+          <p class="hint" id="srcAddProfileHint">不选 AXF/SVD 时，“新增信号”只按该工程建源；<b>选中机型 + AXF/SVD = 覆盖该机型的符号表</b>；不选机型（或直接填新名称）则新建机型。都不要求连接。</p>
 
-          <h4 class="fp-h4">2. 连接方式（可选）</h4>
+          <h4 class="fp-h4">2. 调试器（可选；不填 = 先建机型，稍后再绑定）</h4>
           <div class="field">
             <label>连接方式</label>
             <select id="srcAddKind">
-              <option value="openocd">OpenOCD（SWD 调试器）</option>
+              <option value="openocd">OpenOCD（SWD / HID 调试器）</option>
               <option value="attach">附加 TCL（示波器 / feed.py）</option>
               <option value="sim">仿真</option>
             </select>
@@ -291,18 +415,16 @@
             <div class="field"><label>调试器（USB 序列号）</label>
               <select id="srcAddSerial"><option value="">自动（OpenOCD 自选）</option></select>
             </div>
-            <div class="field"><label>OpenOCD 根目录（可选）</label>
-              <input id="srcAddOcd" type="text" placeholder="留空自动 tools/openocd">
-            </div>
-            <div class="field"><label>接口配置 interface</label>
+            <div class="field"><label>接口配置 interface（调试器 → 目标）</label>
               <div class="row2">
-                <select id="srcAddIface"><option value="">跟随机型 / 自动</option></select>
+                <select id="srcAddIface"><option value="">自动（cmsis-dap）</option></select>
                 <button id="btnSrcAddOcdRefresh" class="mini" type="button" title="重新扫描 OpenOCD 配置">刷新</button>
               </div>
             </div>
-            <div class="field"><label>目标配置 target</label>
-              <select id="srcAddTarget"><option value="">跟随机型 / 自动</option></select>
+            <div class="field"><label>OpenOCD 发行版（可选）</label>
+              <input id="srcAddOcd" type="text" placeholder="留空自动 tools/openocd">
             </div>
+            <p class="hint">目标配置 target（如 lks32mc07x.cfg）由第 1 步的机型决定，不需要在这里选。</p>
           </div>
           <div id="srcAddGeneric" class="hidden"></div>
           <div class="field hidden" id="srcAddAttach">
@@ -335,8 +457,9 @@
           </div>
           <div class="row2">
             <button id="btnSrcAddCreate" class="btn primary" type="button"
-                    title="只按第 1 步选中的工程创建，忽略连接/AXF/序列号等填项">新增信号</button>
-            <button id="btnSrcAddCreateConnect" class="btn" type="button">新增并连接</button>
+                    title="只新增机型/信号源，不连接；选了 AXF/SVD 会新建机型">新增信号（不连接）</button>
+            <button id="btnSrcAddCreateConnect" class="btn" type="button"
+                    title="新增机型/源后再尝试连接；连接失败不影响已创建的机型/源">新增并连接</button>
           </div>
         </div>
       </section>
@@ -449,8 +572,7 @@
             <span id="tlModeText">跟随</span>
           </button>
           <div class="tl-nav" aria-label="历史翻页">
-            <button id="tlBack10" class="tl-nav-btn" type="button" title="窗口起点往前扩 10 分钟：2 分钟 → 12 分钟，可连续扩展">«10m</button>
-            <button id="tlFwd10" class="tl-nav-btn" type="button" title="窗口起点往回收 10 分钟：12 分钟 → 2 分钟">10m»</button>
+            <button id="tlBack10" class="tl-nav-btn" type="button" title="从服务器加载更早的 10 分钟（窗口起点往前提 10 分钟，数据为空也照样移动）">«10m</button>
             <button id="tlLatest" class="tl-nav-btn" type="button" title="回到最近 2 分钟">最新</button>
           </div>
           <div class="tl-main">
@@ -468,13 +590,10 @@
               <span class="tl-time tl-time-r" id="tlLast">--</span>
             </div>
           </div>
-          <div id="tlCache" class="tl-cache hidden" title="服务端分块压缩缓存（仅本地，不上传）">
-            <select id="tlSessionSel" class="tl-session" title="历史录制会话：每个会话有自己的 uid、机型和固定通道"></select>
-            <span id="tlCacheSize">缓存 --</span>
-            <span id="tlCacheLimit" class="tl-cache-limit"></span>
-            <span id="tlCacheState" class="tl-cache-state"> · --</span>
-            <button id="tlCacheSave" class="tl-cache-save hidden" type="button"
-                    title="标记当前缓存会话为已保存（本地标记，不上传）">保存</button>
+          <div id="tlProgress" class="tl-progress hidden" role="progressbar"
+               aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="tl-progress-track"><i id="tlProgressFill"></i></div>
+            <span id="tlProgressText" class="tl-progress-text"></span>
           </div>
         </div>
       </section>
@@ -576,6 +695,7 @@
 <script src="/render-core.js"></script>
 <script src="/render-glm.js"></script>
 <script src="/render-ds.js"></script>
+<script src="/layers.js"></script>
 <script src="/app.js"></script>
 <script src="/pipeline.js" defer></script>
 </body>

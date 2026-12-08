@@ -81,6 +81,25 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(out["signal"]["bound"], 1)
         self.assertEqual(out["signal"]["unresolved"], 1)
         self.assertEqual(out["filter"]["total"], 1)
+        self.assertEqual(out["device"]["machines"], 1)
+        self.assertEqual(out["device"]["machine_ids"], ["CW32L011"])
+        self.assertEqual(out["device"]["sampling"], 1)
+        self.assertEqual(out["device"]["empty"], 0)
+
+    def test_summary_distinguishes_machines_from_bindings(self):
+        # 同一机型绑定多颗调试器：device 节点数 ≠ 机型数；空绑定不算“在采”
+        state = model.PipelineState()
+        model.fold_event(state, {"op": "device.add", "id": "dev_a", "body": device()})
+        model.fold_event(state, {"op": "device.add", "id": "dev_b", "body": device("dev_b")})
+        model.fold_event(state, {"op": "device.add", "id": "dev_c", "body": device("dev_c")})
+        model.fold_event(state, {"op": "signal.add", "id": "sig_0", "body": {
+            "device": "dev_a", "label": "rpm", "symbol": "rpm",
+            "addr": 0x20000000, "resolved": True, "rate": 200}})
+        out = model.summary(state)
+        self.assertEqual(out["device"]["total"], 3, "3 条绑定")
+        self.assertEqual(out["device"]["machines"], 1, "但只有 1 个机型")
+        self.assertEqual(out["device"]["sampling"], 1, "只有 dev_a 真正在采")
+        self.assertEqual(out["device"]["empty"], 2, "dev_b/dev_c 是空绑定")
 
     def test_node_id_stable(self):
         a = model.node_id("signal", "mcu1_motor.rpm")

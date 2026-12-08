@@ -38,7 +38,7 @@ class SerialConflictTest(unittest.TestCase):
         with self.assertRaises(RuntimeError) as cm:
             scope_server.SourceManager.connect_source(
                 mgr, "s2", {"mode": "openocd"})
-        self.assertIn("已被输入源", str(cm.exception))
+        self.assertIn("同一调试器同时只能运行一个采样", str(cm.exception))
         self.assertIn("s1", str(cm.exception))
 
     def test_disconnected_other_does_not_block(self):

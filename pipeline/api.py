@@ -21,6 +21,7 @@ def _payload(app: Any) -> Dict[str, Any]:
     summary["valid"] = bool(runtime.valid)
     summary["errors"] = len(runtime.errors)
     summary["warnings"] = len(runtime.warnings)
+    chain = adapter.build_chain(getattr(app, "manager", None), app, state=state)
     return {
         "ok": True,
         "mode": "log" if hist is not None else "live",
@@ -28,6 +29,7 @@ def _payload(app: Any) -> Dict[str, Any]:
         "state": state.to_dict(),
         "runtime": runtime.to_dict(),
         "summary": summary,
+        "chain": chain,
     }
 
 

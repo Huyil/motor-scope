@@ -65,6 +65,8 @@ class AdapterRetryableTest(unittest.TestCase):
             "Error: CMSIS-DAP command CMD_INFO failed.",
             "Error: could not claim interface",
             "LIBUSB_ERROR_NOT_FOUND",
+            'invalid command name "adapter"',
+            "等待 OpenOCD 启动超时",
         ):
             self.assertTrue(scope_server._is_adapter_retryable(RuntimeError(msg)), msg)
 

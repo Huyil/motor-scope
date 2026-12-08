@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import os
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 from scope_server import App, SimSource
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from support import isolate_runtime  # noqa: E402
+
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -23,6 +27,7 @@ class ScanChipIdTest(unittest.TestCase):
             record_cache_dir=None, no_record_cache=True,
             record_cache_limit_mb=1, record_cache_block_points=100,
         )
+        self._restore_runtime = isolate_runtime()
         self.app = App(args)
         self.app.source = None
 
@@ -31,6 +36,7 @@ class ScanChipIdTest(unittest.TestCase):
             self.app.source = None
         except Exception:
             pass
+        self._restore_runtime()
 
     def test_not_connected_without_autoconnect(self) -> None:
         res = self.app.scan_chip_id({}, auto_connect=False)

@@ -10,9 +10,12 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 PROJECT_ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
 
 import sources
 from sources.base import ConnectionSpec
+
+from support import isolate_runtime  # noqa: E402
 
 
 class RegistryTest(unittest.TestCase):
@@ -77,8 +80,7 @@ class AddSourceExclusiveTest(unittest.TestCase):
         import scope_server
         self.scope_server = scope_server
         self.tmp = tempfile.mkdtemp(prefix="motorscope-reg-")
-        self.old_ws = scope_server.WORKSPACE_PATH
-        scope_server.WORKSPACE_PATH = os.path.join(self.tmp, "workspace.json")
+        self._restore_runtime = isolate_runtime(prefix="ms-reg-rt-", profiles=False)
         args = SimpleNamespace(
             project=PROJECT_ROOT,
             axf=os.path.join(PROJECT_ROOT, "MDK", "Objects", "DR2159.axf"),
@@ -92,22 +94,30 @@ class AddSourceExclusiveTest(unittest.TestCase):
         self.app.manager._save_legacy_primary = lambda: None
 
     def tearDown(self) -> None:
-        self.scope_server.WORKSPACE_PATH = self.old_ws
+        self._restore_runtime()
         import shutil
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_same_serial_rejected_at_add(self) -> None:
+    def test_same_serial_without_machine_reuses(self) -> None:
+        # 新规则：调试器可被多机型指定；但未指定机型的“空闲调试器入口”
+        # 同一身份只留一条（避免堆出 源A/源B 两条空绑定）
         res = self.app.manager.add_source({
             "label": "源A", "kind": "openocd",
             "connection": {"serial": "SN-001"},
         })
         self.assertTrue(res["ok"])
-        with self.assertRaises(RuntimeError) as cm:
-            self.app.manager.add_source({
-                "label": "源B", "kind": "openocd",
-                "connection": {"serial": "sn-001"},  # 大小写不敏感
-            })
-        self.assertIn("一颗调试器只能连接一个设备", str(cm.exception))
+        second = self.app.manager.add_source({
+            "label": "源B", "kind": "openocd",
+            "connection": {"serial": "sn-001"},  # 大小写不敏感
+        })
+        self.assertTrue(second.get("reused"))
+        self.assertEqual(second["source"]["id"], res["source"]["id"])
+        # 指定了不同机型 = 各自的绑定（共用同一调试器，连接时才互斥）
+        third = self.app.manager.add_source({
+            "label": "M1-源", "kind": "openocd", "profile": "N32G003",
+            "connection": {"serial": "sn-001"},
+        })
+        self.assertFalse(third.get("reused"))
 
 
 if __name__ == "__main__":

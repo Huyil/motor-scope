@@ -12,6 +12,9 @@ import ocd
 from scope_server import App, Signal, SimSource
 
 from types import SimpleNamespace
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from support import isolate_runtime  # noqa: E402
+
 
 PROJECT_ROOT = os.path.dirname(HERE)
 
@@ -117,12 +120,14 @@ class WriteValueTest(unittest.TestCase):
             signals=os.path.join(PROJECT_ROOT, "signals.json"),
             openocd="", iface="", target="", verbose=False, rate=100.0,
         )
+        self._restore_runtime = isolate_runtime()
         self.app = App(args)
         self.src = SimSource()
         self.app.source = self.src
 
     def tearDown(self):
         self.app.source = None
+        self._restore_runtime()
 
     def test_not_connected(self):
         self.app.source = None

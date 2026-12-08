@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import shutil
 import tempfile
 import unittest
@@ -16,6 +17,9 @@ from types import SimpleNamespace
 import profiles
 import scope_server
 from scope_server import App, Signal
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from support import isolate_runtime  # noqa: E402
+
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(HERE)
@@ -36,6 +40,7 @@ class ImportFlowTest(unittest.TestCase):
             record_cache_dir=None, no_record_cache=True,
             record_cache_limit_mb=1, record_cache_block_points=100,
         )
+        self._restore_runtime = isolate_runtime()
         self.app = App(args)
         # 把运行期状态全部切到临时目录，避免写真实 profiles/
         self.app.profiles_root = os.path.join(self.root, "profiles")
@@ -54,6 +59,7 @@ class ImportFlowTest(unittest.TestCase):
             self.app.source = None
         except Exception:
             pass
+        self._restore_runtime()
         shutil.rmtree(self.root, ignore_errors=True)
 
     def _profile(self, pid: str):
@@ -101,6 +107,42 @@ class ImportFlowTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(
             profiles.signals_path("N32G003_copy", self.app.profiles_root)))
 
+    def test_same_axf_does_not_create_duplicate_profile_or_file(self) -> None:
+        # 现场：同一份 AXF 每次新增都再存一份（时间戳不同）并建出 xxx-2 机型
+        self.app.import_catalog(
+            self.axf, "LA24020.axf", target="new", profile_name="dup", activate=False)
+        n_prof = len(profiles.list_profiles(self.app.profiles_root))
+        n_files = len(os.listdir(self.app.import_dir))
+        hit = self.app._find_profile_by_axf_bytes(self.axf)
+        self.assertIsNotNone(hit, "按内容应能找到已指向这份 AXF 的机型")
+        self.assertEqual(self.app._find_profile_by_axf_bytes(b"\x7fELF-other"), None)
+
+        # 再导一次同样内容：不应新建机型
+        self.app.import_catalog(
+            self.axf, "LA24020.axf", target="new", profile_name="dup again",
+            activate=False)
+        self.assertEqual(len(profiles.list_profiles(self.app.profiles_root)), n_prof,
+                         "同一份 AXF 不能建出第二个机型")
+        self.assertEqual(len(os.listdir(self.app.import_dir)), n_files,
+                         "同一份 AXF 不能重复落盘")
+
+    def test_axf_override_on_non_active_machine(self) -> None:
+        # “AXF 覆盖”必须能作用于任意机型（不只是当前激活的）
+        self.app.import_catalog(
+            self.axf, "LA24020.axf", target="new", profile_name="OVR", activate=False)
+        before_active = profiles.get_active(self.app.profiles_root)
+        old_meta = profiles.read_profile("OVR", self.app.profiles_root)
+        old_axf = (old_meta.get("source") or {}).get("axf")
+        res = self.app.update_catalog_source({"profile": "OVR", "axf": AXF})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["profile"]["id"], "OVR")
+        new_meta = profiles.read_profile("OVR", self.app.profiles_root)
+        self.assertEqual((new_meta.get("source") or {}).get("axf"), AXF)
+        self.assertNotEqual((new_meta.get("source") or {}).get("axf"), old_axf)
+        self.assertEqual(profiles.get_active(self.app.profiles_root), before_active,
+                         "覆盖非激活机型不能改变当前机型")
+        self.assertEqual(res["counts"]["variables"], 293)
+
     def test_update_axf_by_local_path(self) -> None:
         # 先建一个 N32G003 机型（导入会复制到临时 imports/）
         self.app.import_catalog(
@@ -137,6 +179,59 @@ class ImportFlowTest(unittest.TestCase):
         self.assertEqual(
             profiles.read_profile("N32G003", self.app.profiles_root)["source"]["axf"],
             AXF)
+
+    def test_register_table_apply_keeps_axf_variables(self) -> None:
+        created = self.app.import_catalog(
+            self.axf, "LA24020.axf", table_bytes=self.svd,
+            table_name="N32G003.svd", target="new",
+            profile_name="TBL-A", activate=True)
+        pid = created["profile"]["id"]
+        before = [v["name"] for v in
+                  (profiles.load_catalog(pid, self.app.profiles_root) or {}).get("variables") or []]
+        out = self.app.apply_register_table({"profile": pid, "path": SVD})
+        self.assertTrue(out["ok"])
+        after = [v["name"] for v in
+                 (profiles.load_catalog(pid, self.app.profiles_root) or {}).get("variables") or []]
+        self.assertEqual(before, after, "换寄存器表不能改 AXF 变量")
+        self.assertGreater(out["counts"]["peripherals"], 0)
+
+    def test_register_table_rolls_back_when_axf_missing(self) -> None:
+        created = self.app.import_catalog(
+            self.axf, "LA24020.axf", table_bytes=self.svd,
+            table_name="N32G003.svd", target="new",
+            profile_name="TBL-B", activate=True)
+        pid = created["profile"]["id"]
+        meta = profiles.read_profile(pid, self.app.profiles_root)
+        meta["source"]["axf"] = "/nonexistent/missing.axf"
+        profiles.write_profile(meta, self.app.profiles_root)
+        old_src = dict(meta.get("source") or {})
+        with self.assertRaises(RuntimeError):
+            self.app.apply_register_table({"profile": pid, "path": SVD})
+        after = profiles.read_profile(pid, self.app.profiles_root)
+        self.assertEqual(dict(after.get("source") or {}), old_src,
+                         "失败必须回滚，不能把原配置清空")
+
+    def test_svd_only_import_keeps_axf_variables(self) -> None:
+        # 寄存器表（SVD/JSON）是独立配置：只换外设表，AXF 变量与地址不变
+        first = self.app.import_catalog(
+            self.axf, "LA24020.axf", table_bytes=self.svd, table_name="N32G003.svd",
+            target="new", profile_name="SVDSEP", activate=False)
+        import profiles as _profiles
+        _profiles.set_active("SVDSEP", self.app.profiles_root)
+        self.app._apply_profile_meta(_profiles.read_profile("SVDSEP", self.app.profiles_root))
+        before_vars = first["catalog"]["variables"]
+        before_axf = (_profiles.read_profile("SVDSEP", self.app.profiles_root)
+                      .get("source") or {}).get("axf")
+        res = self.app.import_catalog(
+            None, "", table_bytes=self.svd, table_name="N32G003.svd", target="update")
+        self.assertTrue(res["ok"])
+        cat = _profiles.load_catalog("SVDSEP", self.app.profiles_root) or {}
+        self.assertEqual(len(cat.get("variables") or []), len(before_vars),
+                         "只导 SVD 不能改变 AXF 变量")
+        self.assertGreater(len(cat.get("peripherals") or []), 0, "SVD 应补上外设")
+        meta = _profiles.read_profile("SVDSEP", self.app.profiles_root)
+        self.assertEqual((meta.get("source") or {}).get("axf"), before_axf)
+        self.assertTrue((meta.get("source") or {}).get("svd"))
 
     def test_update_svd_by_local_path(self) -> None:
         self.app.import_catalog(

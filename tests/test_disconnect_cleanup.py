@@ -117,7 +117,7 @@ class AggregateDisconnectTest(unittest.TestCase):
             app=SimpleNamespace(sampler=SimpleNamespace(epoch=0.0)),
         ))
         out = agg._read_one(inst, [SimpleNamespace(key="x")])
-        self.assertEqual(out, [123])
+        self.assertEqual(out, [None])
         self.assertEqual(inst.error, "")
 
     def test_live_backend_error_still_reported(self):
@@ -134,7 +134,7 @@ class AggregateDisconnectTest(unittest.TestCase):
             app=SimpleNamespace(sampler=SimpleNamespace(epoch=0.0)),
         ))
         out = agg._read_one(inst, [SimpleNamespace(key="x")])
-        self.assertEqual(out, [123])
+        self.assertEqual(out, [None])
         self.assertIn("10060", inst.error)
 
     def test_disconnect_clears_old_error(self):

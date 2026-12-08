@@ -609,8 +609,12 @@ def render(signals: Sequence[Dict[str, Any]], samples: Sequence[Sequence[Any]], 
     n = min(len(signals), max(1, int(max_channels)))
     signals = list(signals[:n])
     rows: List[Sequence[Any]] = []
-    for row in samples:
+    # 逐行建副本是纯 Python 循环：每 4000 行让出一次 GIL，避免把采样线程
+    # 饿住（实测重渲染期间 SWD 传输会劣化）。
+    for idx, row in enumerate(samples):
         rows.append([row[0], list(row[1][:n])])
+        if idx % 4000 == 3999:
+            time.sleep(0)
     t0 = float(rows[0][0])
     t1 = float(rows[-1][0])
     if t1 <= t0:
@@ -627,7 +631,9 @@ def render(signals: Sequence[Dict[str, Any]], samples: Sequence[Sequence[Any]], 
         offset = float(sig.get("offset") or 0.0)
         vals: List[float] = []
         series: List[Tuple[float, float]] = []
-        for row in rows:
+        for k, row in enumerate(rows):
+            if k % 4000 == 3999:
+                time.sleep(0)      # 同上：长循环让出 GIL
             if j >= len(row[1]):
                 continue
             raw = row[1][j]

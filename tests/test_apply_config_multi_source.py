@@ -59,8 +59,17 @@ class ApplyConfigMultiSourceTest(unittest.TestCase):
         self.assertEqual([s.key for s in self.mgr.sources["m2"].signals], ["m2::T2.b"])
         self.assertEqual(self.applied[-1], ["m1::T1.a", "m2::T2.b"])
 
-    def test_empty_payload_still_clears(self):
-        scope_server.SourceManager.apply_config(self.mgr, {"signals": []})
+    def test_empty_payload_does_not_clear_by_default(self):
+        # 新开空白页面/旧 localStorage 推空 signals：不能把后台正在采的通道清掉。
+        res = scope_server.SourceManager.apply_config(self.mgr, {"signals": []})
+        self.assertTrue(res.get("empty_ignored"))
+        self.assertEqual([s.key for s in self.mgr.sources["m1"].signals], ["m1::T1.a"])
+        self.assertEqual([s.key for s in self.mgr.sources["m2"].signals], ["m2::T2.b"])
+        self.assertEqual(self.applied, [])
+
+    def test_empty_payload_clears_only_when_explicit(self):
+        scope_server.SourceManager.apply_config(
+            self.mgr, {"signals": [], "allow_empty": True})
         self.assertEqual([s.key for s in self.mgr.sources["m1"].signals], ["m1::T1.a"])
         self.assertEqual(self.applied[-1], [])
 

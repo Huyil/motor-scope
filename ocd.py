@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -38,79 +39,130 @@ def _socket_gone(exc: OSError) -> bool:
             or "非套接字" in text or "bad file descriptor" in text)
 
 
+def _socket_timed_out(exc: OSError) -> bool:
+    return (isinstance(exc, TimeoutError) or getattr(exc, "winerror", None) == 10060
+            or exc.errno in (110, 10060))
+
+
 class OcdError(RuntimeError):
     pass
 
 
+class OcdTransportError(OcdError):
+    """TCL 连接已失效，需要重建；不能继续复用该 socket。"""
+
+
+class OcdTimeoutError(OcdTransportError):
+    """TCL 命令超时；迟到的回复不能当成下一条命令的回复。"""
+
+
+class OcdReadIntegrityError(OcdError):
+    """OpenOCD 返回的批读结果不可信，不能发布为有效样本。"""
+
+
 class TclClient:
-    """OpenOCD tcl_port 的最小同步客户端 (单线程使用, 内部加锁)."""
+    """OpenOCD tcl_port 的同步客户端。外部 TCL 源默认使用原有协议。"""
 
     def __init__(self, host: str = "127.0.0.1", port: int = 6666,
-                 timeout: float = 4.0):
+                 timeout: float = 4.0, *, checked_reads: bool = False):
         self.host = host
         self.port = int(port)
         self.timeout = float(timeout)
+        self.checked_reads = checked_reads
+        # 外部 TCL 桥可能只实现 read_memory 原语（自定义调试器约定），
+        # 连上后探测一次；失败时改用直接下发 read_memory。
+        self.use_ms_read = True
+        self.check_error = ""
         self._sock: Optional[socket.socket] = None
         self._buf = b""
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
 
     @property
     def connected(self) -> bool:
-        return self._sock is not None
+        with self._state_lock:
+            return self._sock is not None
 
     def connect(self) -> None:
         self.close()
+        sock = None
         try:
             sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+            sock.settimeout(self.timeout)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError as exc:
-            raise OcdError("连接 TCL %s:%d 失败: %s" % (self.host, self.port, exc))
-        sock.settimeout(self.timeout)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self._sock = sock
-        self._buf = b""
+            if sock is not None:
+                self._close_socket(sock)
+            cls = OcdTimeoutError if _socket_timed_out(exc) else OcdTransportError
+            raise cls("连接 TCL %s:%d 失败: %s" % (self.host, self.port, exc)) from exc
+        with self._state_lock:
+            old, self._sock = self._sock, sock
+            self._buf = b""
+        if old is not None:
+            self._close_socket(old)
+
+    @staticmethod
+    def _close_socket(sock: socket.socket) -> None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _invalidate(self, expected: Optional[socket.socket] = None) -> None:
+        with self._state_lock:
+            if expected is not None and self._sock is not expected:
+                return  # 旧命令的失败不能关闭已经替换的新 socket。
+            sock, self._sock = self._sock, None
+            self._buf = b""
+        if sock is not None:
+            self._close_socket(sock)
 
     def close(self) -> None:
-        sock, self._sock = self._sock, None
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
+        self._invalidate()
 
-    def _recv_until(self, marker: bytes, deadline: float) -> bytes:
-        while marker not in self._buf:
+    @staticmethod
+    def _recv_until(sock: socket.socket, buf: bytes, marker: bytes,
+                    deadline: float) -> Tuple[bytes, bytes]:
+        while marker not in buf:
             remain = deadline - time.monotonic()
             if remain <= 0:
-                raise OcdError("OpenOCD TCL 响应超时 (%.1fs)" % self.timeout)
-            sock = self._sock
-            if sock is None:
-                raise OcdError("OpenOCD TCL 已断开")
-            try:
-                sock.settimeout(max(0.05, remain))
-                chunk = sock.recv(65536)
-            except OSError as exc:
-                if self._sock is None or _socket_gone(exc):
-                    raise OcdError("OpenOCD TCL 已断开")
-                raise
+                raise TimeoutError("TCL response deadline exceeded")
+            sock.settimeout(remain)
+            chunk = sock.recv(65536)
             if not chunk:
-                raise OcdError("OpenOCD TCL 连接被关闭")
-            self._buf += chunk
-        data, _, self._buf = self._buf.partition(marker)
-        return data
+                raise OcdTransportError("OpenOCD TCL 连接被关闭")
+            buf += chunk
+        data, _, rest = buf.partition(marker)
+        return data, rest
 
     def command(self, text: str, timeout: Optional[float] = None) -> str:
         with self._lock:
-            sock = self._sock
+            with self._state_lock:
+                sock, buf = self._sock, self._buf
             if sock is None:
-                raise OcdError("OpenOCD TCL 已断开")
-            deadline = time.monotonic() + (timeout or self.timeout)
+                raise OcdTransportError("OpenOCD TCL 已断开")
+            limit = self.timeout if timeout is None else float(timeout)
+            deadline = time.monotonic() + limit
             try:
+                if limit <= 0:
+                    raise TimeoutError("TCL command deadline exceeded")
+                sock.settimeout(limit)
                 sock.sendall(text.encode("utf-8") + DELIM)
-                data = self._recv_until(DELIM, deadline)
+                data, rest = self._recv_until(sock, buf, DELIM, deadline)
+            except OcdTransportError:
+                self._invalidate(sock)
+                raise
             except OSError as exc:
-                if self._sock is None or _socket_gone(exc):
-                    raise OcdError("OpenOCD TCL 已断开")
-                raise OcdError("TCL 通信失败: %s" % exc)
+                self._invalidate(sock)
+                if _socket_timed_out(exc):
+                    raise OcdTimeoutError("TCL 通信失败: 响应超时 (%.2fs)" % limit) from exc
+                if _socket_gone(exc):
+                    raise OcdTransportError("OpenOCD TCL 已断开") from exc
+                raise OcdTransportError("TCL 通信失败: %s" % exc) from exc
+            with self._state_lock:
+                if sock is not self._sock:
+                    raise OcdTransportError("OpenOCD TCL 已断开")
+                self._buf = rest
             return data.decode("utf-8", "replace")
 
     def install_halt_reader(self) -> None:
@@ -135,8 +187,7 @@ class TclClient:
         if not regions:
             return []
         spec = " ".join("{0x%08x %d}" % (int(a), int(n)) for a, n in regions)
-        resp = self.command("ms_read_halt {%s}" % spec)
-        return _parse_int_list(resp, expect=sum(int(n) for _, n in regions))
+        return self._read_memory("ms_read_halt", spec, sum(int(n) for _, n in regions))
 
     def resume(self) -> None:
         self.command("resume")
@@ -154,19 +205,86 @@ class TclClient:
             "}"
         )
         self.command(proc)
+        if not self.checked_reads:
+            return
+        # `capture` 同步挂 OpenOCD 的日志回调：有输出时它返回日志而**不是**
+        # Tcl 结果，所以结果和状态先存进局部变量，再用“帧 + 状态”返回。
+        try:
+            ack = self.command(
+                "proc ms_read_checked {reader regions} {\n"
+                "  set logs [capture {set rc [catch {$reader $regions} result]; list}]\n"
+                # 适配器层的任何报错都说明这批字不可信，不只是 transfer count：
+                # 现场还见过 \"CMSIS-DAP command mismatch. Expected 0x5 received 0x0\"
+                # （它同样会把错位数据当结果返回）。
+                "  set low [string tolower $logs]\n"
+                "  if {[string match {*cmsis-dap*} $low] && (\n"
+                "      [string match {*mismatch*} $low] || [string match {*error*} $low]\n"
+                "      || [string match {*fail*} $low])} {\n"
+                "    return \"MS_READ_MISMATCH\\n$logs\"\n"
+                "  }\n"
+                "  if {$rc != 0} { return \"MS_READ_ERROR\\n$result\\n$logs\" }\n"
+                "  return \"MS_READ_OK\\n$result\"\n"
+                "}; if {[string trim [capture {echo motorscope-capture-ready; list}]] "
+                "ne \"motorscope-capture-ready\"} {error {OpenOCD capture callback unavailable}}; "
+                "ms_read_checked list {}"
+            )
+            if ack != "MS_READ_OK\n{}":
+                raise OcdReadIntegrityError("OpenOCD 批读校验初始化失败: %r" % ack[:200])
+        except OcdReadIntegrityError as exc:
+            # 老构建没有 capture/回调：退回原来的未校验读取并把原因记在 client 上
+            # 留给日志。不能因为“加不上保险”就拒绝连接——那会让本来能用的
+            # 第三方 OpenOCD 装机直接不可用。
+            self.checked_reads = False
+            self.check_error = str(exc)
+
+    def _read_memory(self, reader: str, spec: str, expect: int) -> List[int]:
+        if not self.checked_reads:
+            return _parse_int_list(self.command("%s {%s}" % (reader, spec)), expect=expect)
+        resp = self.command("ms_read_checked %s {%s}" % (reader, spec))
+        tag, sep, payload = resp.partition("\n")
+        if tag == "MS_READ_MISMATCH" and sep:
+            # 取第一条 CMSIS-DAP 相关日志原文（transfer count / command
+            # mismatch / 其它适配器错误），错误里要能看出真实原因
+            detail = next((line.strip() for line in payload.splitlines()
+                           if "cmsis-dap" in line.lower()), "")
+            raise OcdReadIntegrityError(detail or "CMSIS-DAP 适配器报错（批读不可信）")
+        if tag == "MS_READ_ERROR" and sep:
+            detail = payload.strip()
+            low = detail.lower()
+            # “断连/适配器错”这类失败必须按可恢复错误报上去：否则采样线程只
+            # 记一条红字、不重建会话，就会出现“显示错误但永远不自动重连”。
+            if any(k in low for k in ("cmsis-dap", "failed to read memory",
+                                      "jtag", "swd", "connection", "no ack")):
+                raise OcdReadIntegrityError("适配器读取失败: %s" % detail[:200])
+            raise OcdError("read_memory 失败: %s" % detail[:200])
+        if tag != "MS_READ_OK" or not sep:
+            raise OcdReadIntegrityError("OpenOCD 返回未校验的批读数据: %r" % resp[:200])
+        try:
+            return _parse_int_list(payload, expect=expect)
+        except OcdError as exc:
+            raise OcdReadIntegrityError(str(exc)) from exc
+
+    def read_memory_words(self, addr: int, count: int) -> List[int]:
+        """直接下发 read_memory；供只认这条原语的桥使用。"""
+        resp = self.command("read_memory 0x%08x 32 %d" % (int(addr), int(count)))
+        return _parse_int_list(resp, expect=int(count))
 
     def read_words(self, addr: int, count: int) -> List[int]:
-        resp = self.command("ms_read {{0x%08x %d}}" % (int(addr), int(count)))
-        return _parse_int_list(resp, expect=count)
+        if not self.use_ms_read:
+            return self.read_memory_words(addr, count)
+        return self._read_memory("ms_read", "{0x%08x %d}" % (int(addr), int(count)), int(count))
 
     def read_regions(self, regions: Sequence[Tuple[int, int]]) -> List[int]:
         """regions: [(word_aligned_addr, word_count), ...] -> 拼接后的 32bit 字列表."""
         if not regions:
             return []
+        if not self.use_ms_read:
+            out: List[int] = []
+            for addr, words in regions:
+                out.extend(self.read_memory_words(addr, words))
+            return out
         spec = " ".join("{0x%08x %d}" % (int(a), int(n)) for a, n in regions)
-        resp = self.command("ms_read {%s}" % spec)
-        total = sum(int(n) for _, n in regions)
-        return _parse_int_list(resp, expect=total)
+        return self._read_memory("ms_read", spec, sum(int(n) for _, n in regions))
 
     def write_mem(self, addr: int, size: int, value: int) -> None:
         """写 1/2/4 字节. 调用方保证地址/值合法; 这是唯一会改目标内存的入口."""
@@ -181,8 +299,6 @@ def _parse_int_list(text: str, expect: Optional[int] = None) -> List[int]:
     raw = text.strip()
     if raw.startswith("{") and raw.endswith("}"):
         raw = raw[1:-1].strip()
-    if not raw:
-        return []
     out: List[int] = []
     for tok in raw.split():
         tok = tok.strip().strip(",")
@@ -334,9 +450,17 @@ class OcdProcess:
         self._job = _WindowsJob()
 
     # ---- 日志 -----------------------------------------------------
+    # OpenOCD 会把每条 Tcl 命令的返回值也打进自己的日志：采样期间就是
+    # MS_READ_OK / 一串 0x 字，每秒几百行，会把真正的诊断冲掉。
+    _ECHO_TAGS = ("MS_READ_OK", "MS_READ_MISMATCH", "MS_READ_ERROR")
+    _ECHO_WORDS = re.compile(r"^(?:0x[0-9a-fA-F]+)(?:\s+0x[0-9a-fA-F]+)*$")
+
     def _append_log(self, line: str) -> None:
         line = line.rstrip("\r\n")
         if not line:
+            return
+        if line.startswith(self._ECHO_TAGS) or self._ECHO_WORDS.match(line):
+            self._echo_dropped = getattr(self, "_echo_dropped", 0) + 1
             return
         # LKS/长块读时 openocd 会把整块数据回显到 stdout, 截断避免日志爆内存
         if len(line) > 400:
@@ -412,17 +536,22 @@ class OcdProcess:
             fatal = self._adapter_fatal_line()
             if fatal:
                 raise OcdError("CMSIS-DAP 适配器初始化失败: %s" % fatal)
+            client = TclClient("127.0.0.1", self.port, timeout=2.0, checked_reads=True)
             try:
-                client = TclClient("127.0.0.1", self.port, timeout=2.0)
                 client.connect()
                 client.install_reader()
+                if getattr(client, "check_error", ""):
+                    self._append_log("WARN: 批读完整性校验不可用，本次会话按未校验读取: %s"
+                                     % client.check_error)
                 # 握手: TCL 通了就算成功；CPUID 读不到时按 RISC-V/运行态继续
                 cpuid = None
                 try:
                     cpuid = client.read_words(0xE000ED00, 1)[0]
+                except (OcdTransportError, OcdReadIntegrityError):
+                    raise
                 except Exception as exc:
                     if require_cpuid:
-                        raise OcdError("CPUID 读取失败: %s" % exc)
+                        raise OcdError("CPUID 读取失败: %s" % exc) from exc
                     self._append_log("INFO: CPUID 读取失败（RISC-V 可能在运行），继续: %s" % exc)
                 if cpuid == 0:
                     self._append_log("INFO: 目标不是 Cortex-M (CPUID=0)，按 RISC-V / 其它架构继续")
@@ -434,6 +563,7 @@ class OcdProcess:
                     self.port, "0x%08x" % cpuid if cpuid is not None else "?"))
                 return client
             except (OcdError, OSError) as exc:
+                client.close()
                 last_err = str(exc)
                 time.sleep(0.15)
         raise OcdError("连接 OpenOCD TCL 超时 (port %d): %s\n%s"

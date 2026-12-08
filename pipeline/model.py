@@ -391,10 +391,22 @@ def summary(state: PipelineState) -> Dict[str, Any]:
     bound = sum(1 for s in signals if s.enabled and s.resolved and s.addr is not None)
     unresolved = sum(1 for s in signals if s.enabled and (not s.resolved or s.addr is None))
     disabled = sum(1 for s in signals if not s.enabled)
+    # 分层模型：devices 里每个节点是一条「机型 ↔ 调试器」绑定，不是一台物理设备。
+    # 同一机型绑定多颗调试器时会重复出现，所以单独报 machines 数，UI 不再把
+    # 绑定数叫“N 台”。
+    machines = {d.profile for d in devices if d.profile}
+    sampling = sum(1 for d in devices
+                   if d.enabled and any(s.device == d.id and s.enabled for s in signals))
     return {
         "device": {
             "total": len(devices), "enabled": sum(1 for d in devices if d.enabled),
             "drivers": sorted({d.driver for d in devices}),
+            "machines": len(machines),
+            "machine_ids": sorted(machines),
+            # 真正有采样列的绑定：没有通道的空绑定不算“在采”
+            "sampling": sampling,
+            "empty": sum(1 for d in devices
+                         if not any(s.device == d.id for s in signals)),
         },
         "signal": {
             "total": len(signals), "bound": bound, "unresolved": unresolved,

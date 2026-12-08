@@ -48,3 +48,4 @@ custom/*/build/
 custom/*/dist/
 custom/*/.venv/
 custom/*/*.csv
+profiles/*.bak*

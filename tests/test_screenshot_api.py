@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import os
+import sys
 import unittest
 from types import SimpleNamespace
 
 import screenshot
 from scope_server import App, Signal
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from support import isolate_runtime  # noqa: E402
+
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -23,6 +27,7 @@ class ScreenshotDataTest(unittest.TestCase):
             record_cache_dir=None, no_record_cache=True,
             record_cache_limit_mb=1, record_cache_block_points=100,
         )
+        self._restore_runtime = isolate_runtime()
         self.app = App(args)
         self.app.source = None
         self.sig_a = Signal({"id": "a", "name": "a", "addr": 0x20000000,
@@ -41,6 +46,7 @@ class ScreenshotDataTest(unittest.TestCase):
             self.app.source = None
         except Exception:
             pass
+        self._restore_runtime()
 
     def test_all_time_and_info(self) -> None:
         info = self.app.screenshot_info()

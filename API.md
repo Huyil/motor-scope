@@ -6,6 +6,8 @@
 保持默认的 `127.0.0.1` 监听。页面本身就是这套 API 的客户端；Agent 可以直接读，
 不需要解析 HTML。
 
+**优先看图**：想看波形/找异常/判断趋势，先 `GET /api/screenshot` 拿一张 PNG（`?seconds=30&signals=<id>&width=1400&height=420`，或用 `all=1` / `start=&end=` 指定范围），一张图顶几十万个点；只有需要精确数值时才去读 `/api/history`。
+
 ## 建议事项（Agent / 脚本先读）
 
 > 这是一套**共享单调试器、无鉴权、有副作用**的实时接口。先按本节顺序做，能避开大部分坑：
@@ -57,6 +59,10 @@ curl -s -X POST http://127.0.0.1:8765/api/read \
 - `size` 只支持 1/2/4 且地址按宽度对齐；服务端只允许 RAM
   `0x2000_0000..0x2000_2000` 和 SFR `0x4000_0000..0x5000_0000`，超出直接拒绝；
 - 返回 `verified:false` 表示写已发出但回读不一致（固件在改/寄存器只读），**不要当成功**。
+- 采集异常（源 `recovering=true` 或 `error` 非空）期间写会被拒绝：那时回读不可信，
+  读-改-写可能顺手改坏同字其它位。先修好采集再写。
+- 从页面/自动化发起的写建议带上该源的 `session`（见 `GET /api/sources`）：源在
+  期间重连过就直接报错，而不是把值写到新会话的错误地址上。
 
 ```bash
 curl -s -X POST http://127.0.0.1:8765/api/write \
@@ -69,23 +75,82 @@ curl -s -X POST http://127.0.0.1:8765/api/write \
   -d '{"addr":1073741824,"size":4,"value":10,"bit":[8,4]}'
 ```
 
+### 时间轴：页面上的 `t=xxx` 就是 `t_ms`
+
+页面游标提示里的 `t=`（还有时间轴上的相对时间）就是 `/api/history` 每行的第一个数
+`t_ms`：**服务启动以来的毫秒**，不是墙钟。换算只有一个公式：
+
+```
+wall_ms  = wall_start_ms + t_ms        # epoch 毫秒
+```
+
+`wall_start_ms` 出现在 `/api/status`、`/api/history`（含 `?before=` 分支）和
+`/api/time` 里；`run_id` 是本次进程标识——服务重启后 `run_id` 变、`t_ms` 从 0 重来。
+
+```bash
+curl "http://127.0.0.1:8765/api/time"                     # 一次拿到全部换算依据
+curl "http://127.0.0.1:8765/api/time?t=44485"             # t_ms -> wall_ms
+curl "http://127.0.0.1:8765/api/time?wall=1795768118987"  # wall_ms -> t_ms
+```
+
+返回：`unit/axis/formula/run_id/wall_start_ms/server_wall_ms/last_t_ms/last_wall_ms/retention`，
+带 `t` 或 `wall` 时多回 `t_ms` 与 `wall_ms`。**智能体读界面上的 `t=44.49 s` →
+`t_ms=44485` → `wall_ms=wall_start_ms+44485` 即可对上墙钟**；页面悬停提示现在也同时
+显示 `t_ms=` 与本地时间，两边看到的是同一个数。
+
 ### 怎么读历史
+
+**推荐只用一种写法：给时间窗，服务端自己决定取内存还是录制缓存。**
+
+| 参数 | 时间轴 | 说明 |
+| --- | --- | --- |
+| `start` / `end` | 运行时间轴 `t_ms`（相对本次启动） | 可只给一端：缺 `start` 从最早、缺 `end` 到最新 |
+| `wall_start` / `wall_end` | 现实时间轴（epoch 毫秒） | 等价于 `t_ms = wall_ms - wall_start_ms`；响应回带 `wall_start_ms` |
+| `max_points` | — | 只控制**抽稀**上限（默认 50000）。**不缩窗口**：超了就均匀抽稀并保留首尾 |
+
+```bash
+# 现实时间轴：最近 10 分钟
+now=$(date +%s%3N)
+curl "http://127.0.0.1:8765/api/history?wall_start=$((now-600000))&wall_end=$now&max_points=20000"
+
+# 运行时间轴：本次启动后的第 0~300 秒
+curl "http://127.0.0.1:8765/api/history?start=0&end=300000"
+```
+
+响应里 `source` 说明这段数据从哪来（`memory` / `cache` / `mixed`），`decimated` 说明是否抽稀，
+`requested`/`start`/`end` 是请求与实际覆盖的时间，`retention` 给出内存窗口和缓存状态。
+**同一次运行内不会再有"翻过缓冲就返回空"的情况**，也不需要先算 180 秒/40000 点这些小上限。
+
+以下旧写法继续可用（内部同样走上面的合并读取）：
 
 - **最近 N 点**：`GET /api/history?limit=500`（默认 1000，最大 40000）；
 - **某时间点之前**：`GET /api/history?before=<t_ms>&limit=500`；
-- **兼容旧调用**：`GET /api/history?seconds=60`（最多 180 秒）；
+- **兼容旧调用**：`GET /api/history?seconds=60`（内存缓冲最多 180 秒；录制缓存开着时
+  更大的 `seconds` 会自动往前接，响应里的 `source` 说明这段来自 `memory` 还是
+  `memory+cache` 的 `mixed`）；
 - **持续增量**：`GET /api/history/next?after=<cursor>&timeout=20&limit=1000`；
   返回的 `cursor` 作为下一次的 `after`，没数据时最多挂起 `timeout` 秒（不是错误）；
 - `generation` 变化说明采样配置/信号源变了，旧 `cursor` 作废，要重新读 `/api/config`；
 - `run_id` 是本次服务进程的标识；**服务重启后 `run_id` 变化，`t_ms` 从 0 重新开始**。
   `run_id` 变了或 `/api/history/next` 返回 `reset:true`，丢掉旧 cursor 重新读；
-- `gap:true` 表示请求的时间早于环形缓冲里最老的点（数据已被挤掉）；
+- `gap:true` 只出现在**缓存也没开**或时间早于本次进程启动的旧写法里；缓存开着时
+  `?before=` 会自动往前接，`gap` 转 `false`；
 - `t_ms` 是相对服务器启动的毫秒，不是 wall clock；`/api/status` 的 `wall_start_ms + t_ms`
   可还原墙钟毫秒，也可直接用 `/api/screenshot?format=json` 里的 `start_wall_ms/end_wall_ms`；
-- 内存 history 最多 40000 点；更长的整段会话用
-  `GET /api/record-cache/overview` / `GET /api/record-cache/window?start=&end=`；
-- 改采样通道（`POST /api/config` 的 `signals` 变化）会清空历史并让 `generation` +1，
-  需要重新开始读；多客户端共享同一套配置，改之前先确认没有别人在用。
+- 内存 history 是**定长环形缓冲**：默认 40000 点，200 Hz 时只覆盖最近约 200 秒
+  （启动参数 `--history-points` 可调）。`/api/history` 的响应带 `retention`
+  （`points/count/oldest/latest/span_ms/cache_enabled/hint`），可回看的秒数 =
+  `points ÷ rate`；
+- 缓冲外的老数据：`/api/history?before=<t_ms>&limit=N` 与 `?seconds=` 会**自动**从
+  录制缓存补（响应 `source` 为 `cache` 或 `mixed`，`gap` 转 false），所以同一次运行
+  内往回翻不会再撞墙；也可以直接调 `GET /api/record-cache/overview` /
+  `GET /api/record-cache/window?start=<ms>&end=<ms>&max_points=`。若服务是用
+  `--no-record-cache` 启动的，缓存里什么都没有（`retention.cache_enabled=false`），
+  那时内存窗口外的数据服务端确实已经没有了；**跨进程重启**的历史用
+  `/api/record-cache/window?session=<uid>` 读（`/api/record-cache/sessions` 列出来）；
+- 改采样通道（`POST /api/config` 的 `signals` 变化）会**保留**仍然存在的通道、
+  新通道补 `null`，并让 `generation` +1（旧 cursor 作废，需要重新读）；多客户端共享
+  同一套配置，改之前先确认没有别人在用。
 
 ```bash
 # 最新值（最后一行）
@@ -102,7 +167,7 @@ curl -s "http://127.0.0.1:8765/api/history/next?after=1441480.1&timeout=20&limit
 - 换调试器、换目标板、重新给目标上电、换接线之前；
 - 长时间不再采样时，释放探针给别的工具/别的项目；
 - 连接异常、目标卡死、OpenOCD 报错时：断开 → 重新连接，比在原连接上反复重试可靠；
-- **切换机型会自动断开**（地址整体变了），切完需要重新连接；
+- **切换机型默认不断开**（只换符号表，采样集按通道名重映射到新地址）；只有目标机型没有已连接的绑定、或调用方显式 `reconnect:true` 时才需要重新连接；
 - `POST /api/reset` 只复位目标，不会断开连接；
 - `POST /api/scan/id` 在不带 `keep_connected:true` 时，会自动连接→扫描→断开；
 - 断开后内存里的 history/信号表仍然可读，`/api/screenshot` 也还能截已有历史；
@@ -252,6 +317,7 @@ GET /api/history/next?after=1441480.1&timeout=20&limit=1000
 | 接口 | 用途 |
 | --- | --- |
 | `GET /api/status` | 连接状态、实际采样率、`generation`/`run_id`、`history` 点数、`oldest_t`/`latest_t`、`config.signals`、`wall_start_ms`、`lan.ips/port`（分享链接优先用 192.*） |
+| `GET /api/history` | 统一历史读取：`?start=&end=`（运行时间轴 t_ms）或 `?wall_start=&wall_end=`（现实时间戳 epoch ms），`max_points` 只抽稀不缩窗口；越界自动从录制缓存补，响应 `source` 标 `memory`/`cache`/`mixed`。旧写法 `?limit=`、`?before=`、`?seconds=` 仍可用 |
 | `GET /api/config` | 只读当前共享采样配置：`signals`（与 history 列同序）、`rate`、`generation`、`signal_flags`。**没有空表语义**；之前误用的 GET 现在是合法只读接口 |
 | `GET /api/docs` | 人类可读的 API 文档页（HTML，实时渲染自本文件；`?format=md` 返回 Markdown 原文） |
 | `GET /api/signal-flags` | API 侧表/波/写/颜色覆盖：`{"ok":true,"flags":{id:{table,plot,write}}}` |
@@ -261,6 +327,7 @@ GET /api/history/next?after=1441480.1&timeout=20&limit=1000
 | `GET /api/catalog/source` | 当前/指定机型的源文件路径与存在性：`source.{axf,header,svd,table,map}` + `exists.*`；`?profile=<ID>` 查非当前机型。更新 AXF 前先用它确认路径 |
 | `GET /api/reginfo?model=<ID>` | 该型号的寄存器描述（entries 数组；没有就返回空） |
 | `GET /api/profiles` | 机型列表：`id/name/mcu/arch/available/variables/peripherals/source_axf` + `active` |
+| `GET /api/machines` | 分层模型的联系视图：机型列表 + 每机型 `bindings[]`（绑定该机型的调试器/源状态）+ `unbound_debuggers[]`；只读，不改变任何状态 |
 | `GET /api/profiles/config` | 只读某机型已保存的 `config.json`：`?id=<ID>`（缺省当前机型），返回 `profile/config/saved_at`。刷新页面时前端用它对齐本地存档，避免浏览器旧缓存覆盖机型配置 |
 | `GET /api/log` | 服务 + OpenOCD 尾部日志 |
 | `GET /api/usb-devices` | 枚举当前连接的 USB 设备，返回 `supported`（**每个调试探针实例一条**，含 `vid/pid/serial/name/backend/iface/arch/status`，以及 `in_use`/`used_by`：正被哪个输入源占用）；`?all=1` 附带 `others`/`total`。Windows 走 WMI（无需 pyusb/驱动），Linux 走 pyusb/sysfs。同款多设备用 `serial` 区分，可直接作为 `POST /api/connect` 或 `POST /api/sources` 的 `serial`。纯枚举不占用设备；不可用时返回 `ok:true, available:false, error`，不会 500 |
@@ -269,12 +336,19 @@ GET /api/history/next?after=1441480.1&timeout=20&limit=1000
 | `GET /api/scan/id` | 只读扫描当前已连接目标的芯片 ID（等同 `POST /api/chip/probe` 的读操作）；未连接返回 `ok:false, connected:false, error:"未连接"`，**不会自动连接** |
 | `GET /api/screenshot/info` | 截图前先看这里：当前可用时间范围 `oldest/latest/duration_ms`、采样率、可绘制的 `signals[]`、渲染风格 `render`（`web-panes` 双时间轴/网格密度）、示例 URL |
 | `GET /api/screenshot` | 生成波形 PNG（给智能体/脚本看），渲染风格与网页波形区一致（深色 pane、面积填充、每通道独立 y 轴）。`all=1` 全部时间；`seconds=10` 最近 10 秒；`start=`/`end=` 指定 `t_ms` 时间窗；`signals=id1,id2` 选通道；`width/height/theme/title`；`format=json` 返回 base64 PNG + 每通道 min/max/avg。别名 `GET /api/screenshot.png` |
-| `GET /api/sources` | 多输入源列表：每源 `id/label/kind/profile/arch/mcu/connected/rate/rate_actual/error/signals` + `primary/fusion_rate` |
+| `POST /api/sources/<id>` | 改单个源：`{rate, label, connection, launch, enabled}`。`rate` 是该调试器自己的读取频率（0.1–300 Hz），与融合采样率（`POST /api/config` 的 `fusion_rate`）互不影响。只改参数、**不会自动重连**；要让新连接参数立刻生效用 `POST /api/sources/<id>/params` |
+| `POST /api/sources/<id>`（补充） | `filter_suspect`：值级“腐坏读数”判据开关。默认**只对真实调试器/烧录器**（`kind=openocd`/`hid`）启用；`attach`（TCL 桥，µV 级大数值）与 `sim` 默认关闭，可显式打开/关闭 |
+| `GET /api/sources`（补充） | 每源还带 `suspect`（当前可疑读数说明）、`last_bad`（最近一次被拒收的坏读：`t/signal/raw/reason`）、`drops`（拒收次数）、`recoveries`（会话重建次数）、`filter_suspect`（值级判据是否启用） |
+| `GET /api/sources` | 多输入源列表：每源 `id/label/kind/profile/arch/mcu/connected/recovering/rate/rate_actual/error/session/signals` + `primary/fusion_rate`。`recovering=true` 表示该源采样已出错、正在退避重连（此期间它的列返回 `null`，不会补旧值）；`session` 在每次连接/断开后都会变，写入时必须回传（`POST /api/write` 的 `session`），否则拒绝。`machine` / `debugger` / `machine_params` 给出机型、调试器身份和该机型下的 target/iface |
+| `POST /api/sources`（行为） | 新建源时通道选择来自 `profiles/<机型>/config.json`；没有存档时只用 `profile.defaults`，**不再自动抓符号表前 4 个变量**。`connection.target/iface` 若没显式给，使用该机型的默认值 |
 | `GET /api/openocd/configs` | 列出可选 OpenOCD 配置：`?root=<根目录>&arch=cw32|riscv`，返回 `interfaces[]/targets[]`（name+绝对 path）、默认 interface/target、exe/scripts |
 | `POST /api/sources` | 新建输入源：`{"label":"主控","kind":"openocd|attach|sim","profile":"DR2159","rate":200,"connection":{"serial":"...","iface":"cmsis-dap-v1.cfg"}}`；`connection.serial` 决定用哪颗探针。同一 serial 已被在连的源占用时，再连会返回明确错误（不会让两个 OpenOCD 抢同一颗探针） |
 | `POST /api/sources/import` | multipart：`axf`（必填）+ `table`（SVD/JSON 可选）+ `name/mcu/kind/rate/serial/host/port`；**不切换当前机型**，直接新建 profile 并绑定为新源 |
-| `POST /api/sources/<id>/connect` | 连接指定源；body 同旧 `/api/connect`（mode/arch/target/iface/serial/host/port）。失败返回 500 + `error`，**同时写入该源 `status.error`**，前端把它显示在对应的调试器/源卡片上 |
+| `POST /api/sources/<id>/connect` | 连接指定源；body 同旧 `/api/connect`（mode/arch/target/iface/serial/host/port）。**幂等**：同 kind + 同连接参数重复调用返回 `unchanged:true`，不重建会话、不制造采样空洞；`force:true` 才强制重连。失败返回 500 + `error`，**同时写入该源 `status.error`**，前端把它显示在对应的调试器/源卡片上 |
 | `POST /api/sources/<id>/disconnect` | 断开指定源；其它源继续采样 |
+| `POST /api/sources/<id>/params` | 只改**调试参数**（`connection`/`launch`/`rate`），不动机型符号。传输参数变化且源在线时默认重连一次；`reconnect:false` 只落盘并返回 `reconnect_required:true` |
+| `POST /api/sources/<id>/service` | `{"action":"start"\|"stop"}` 手动开关桥服务（如 CH906A 的 TCL 桥+面板，需机型 `launch` 配置）。start 以 `own=boot` 拉起（断开采样不停，面板常驻）；stop 强制停止。没配 launch 的绑定返回错误 |
+| `POST /api/profiles/params` | 只改**机型属性** `{profile, arch, target, interface, mcu}`：target 属于机型，不是调试器。所有绑定该机型的调试器下次连接用新 cfg；**不重建符号、不重连**当前会话。页面连接时不再发送 `target` |
 | `DELETE /api/sources/<id>` | 移除源并从融合列中删掉它的信号 |
 | `GET /api/record.csv` | 后端录制 CSV（需要先 POST `/api/record` 开启）；`?ids=a,b` 选列，未命中任何列时回退为全部录制列，不会只导出 `t_ms` |
 | `GET /api/share/<id>` | 取回分享快照；30 天/最多 200 条，持久化在 `imports/shares.json` |
@@ -286,7 +360,10 @@ GET /api/history/next?after=1441480.1&timeout=20&limit=1000
 | --- | --- |
 | `POST /api/share` | 保存当前前端快照（信号集 + 分组布局 + 时间窗口/图表开关），返回 `{"ok":true,"id":"..."}`；链接 `#share=<id>` |
 | `POST /api/view` | `{"clientId":"c1","label":"dsh","visible":["信号id",...],"layout":{groups,rows,table,plot,axes,write}}`：上报本端表/波显示集合与波形分组布局，用于其他端“正在查看”提示、删除确认和“复制布局”；`layout.write` 为写入模块快照；不影响采样 |
-| `POST /api/config` | `{"signals":[...],"rate":100}`，**单调试器共享采样配置**：应用后广播 `config` 给所有 SSE 客户端；通道变了清历史。多客户端时新客户端采用服务器当前配置，不自动覆盖 |
+| `POST /api/config` | `{"signals":[...],"rate":100}`，**单调试器共享采样配置**：应用后广播 `config` 给所有 SSE 客户端。**空 `signals` 默认被忽略**（保护后台采样），要显式清空须带 `allow_empty:true`；多客户端时新客户端采用服务器当前配置，不自动覆盖 |
+| `POST /api/machines/<id>/bind` | 把机型绑定到调试器：`{"source":"<源ID>"}` 复用已有绑定，或 `{"kind","connection","label","rate"}` 按调试器身份查找/新建。**只换机型/符号，不断开**；一颗调试器同时只属于一个机型 |
+| `POST /api/machines/<id>/unbind` | 解除机型绑定：`{"source":"<源ID>"}`（缺省解绑全部）。调试器保留、连接保留、可再绑其它机型；彻底删除用 `DELETE /api/sources/<id>` |
+| `POST /api/machines/<id>/symbols` | 只换该机型的 AXF/SVD（等价 `POST /api/catalog/axf` + `profile`）：重建符号后按名字重映射**所有**绑定该机型的源的采样通道，不重连 |
 | `POST /api/signal-flags` | `{"id":"x","table":true,"plot":false,"write":false,"color":"#22d3ee"}` 或批量 `{"flags":{"id":{...}}}`；`read:true` 只做一次读取，`clear:true` 撤销该 id 的覆盖。浏览器轮询/SSE 应用后重新下发采样配置 |
 | `POST /api/record` | `{"active":true}` 开始后端录制 |
 | `POST /api/connect` | `{"mode":"openocd"|"sim"|"attach", "iface":"cmsis-dap.cfg"?, "serial":"002B..."?, "openocd":"自定义根目录"?}` 重新连；`iface` 覆盖默认 interface cfg，`serial` 通过 `-c "adapter serial <serial>"` 精确指定用哪个同款调试器（多 DAP 切换用，值来自 `GET /api/usb-devices`）；`openocd` 指定自定义 OpenOCD 根目录，留空则只在工程 `tools/openocd/` 查找 |
@@ -298,7 +375,7 @@ GET /api/history/next?after=1441480.1&timeout=20&limit=1000
 | `POST /api/scan/id` | `{"connect":true?, "keep_connected":false?, "mode":"openocd"?, "iface":..., "serial":..., "openocd":..., "arch":...}`：扫描芯片 ID。已连接时直接扫描；未连接且 `connect=true`（默认 true）时用当前机型/传入参数临时连接，扫描后默认断开；`keep_connected=true` 保留连接。返回 `ok/connected/autoconnect/kept_connected/was_connected/chip/profile` |
 | `POST /api/catalog/axf` | **按本机路径更新 AXF/SVD/头文件并立即重建**：`{"axf":"D:\\...\\fw.axf","svd":"...","header":"...","table":"...","map":"...","profile":"N32G003","mcu":"...","ram":[536870912,536879104],"target_cfg":"...","interface":"..."}`。不复制文件，profile 直接指回构建输出，下一次构建后再次调用即可；`axf` 变化会自动按 ELF 段更新 `ram/arch`，SVD 变化会按 `<name>` 更新型号。别名 `POST /api/catalog/source/update` |
 | `POST /api/catalog/reload` | 从当前机型的源 AXF/SVD 重建 signals.json；请求体带 `axf`/`svd`/`header`/`table`/`map` 路径时等价于 `POST /api/catalog/axf` |
-| `POST /api/profiles/switch` | `{"id":"LKS32-FOC"}` 切换机型；返回 `catalog/config/profile(s)`，会断开调试源 |
+| `POST /api/profiles/switch` | `{"id":"LKS32-FOC"}` 切换当前机型视图；优先选该机型已绑定的源，返回 `catalog/config/profile(s)/source/was_connected/still_connected`。**默认不断开调试器**；换机型按目标机型 `config.json`/`profile.defaults` 恢复通道（不把上一个机型的同名通道带过来），换 AXF 才按名字重映射地址；`connect_source` 幂等，页面刷新不会造成采样中断 |
 | `POST /api/profiles/create` | `{"name":"N32G003","base":"DR1152"}` 复制指定/当前机型为新机型并切换（“新建副本”入口） |
 | `POST /api/profiles/config` | `{"config":{...},"manual":true}` 保存前端工程快照到 `profiles/<ID>/config.json`。只保留绑定该机型的源（`source -> profile` 归属）的通道；`default::` / 无 source 的旧行放行，其它源的跨源行会被服务端过滤，避免多源同屏时把 `[SPEED] rpm` 写进 N32G003 配置 |
 | `POST /api/profiles/build` | `{"id":"LKS32-FOC"}` 重建该机型符号表；返回新 `catalog/counts` |
@@ -779,16 +856,25 @@ curl -s 'http://127.0.0.1:8765/api/pipeline/history?since=0&limit=200'
     "ports": [], "edges": [],
     "errors": [], "warnings": []
   },
-  "summary": {"device": {"total": 1}, "signal": {"total": 1, "bound": 1, "unresolved": 0}}
+  "summary": {"device": {"total": 1}, "signal": {"total": 1, "bound": 1, "unresolved": 0}},
+  "chain": {
+    "sources": [{"id": "dap:002b...", "label": "H7Tool", "kind": "openocd", "endpoint": "S/N 002B...", "connected": true, "rate": 200, "rate_actual": 199.4}],
+    "mcus": [{"id": "LKS32MC07x", "mcu": "LKS32MC07x", "arch": "cw32", "target": "lks32mc07x.cfg", "reg_source": "LKS32MC07x.svd", "detected_chips": []}],
+    "machines": [{"id": "LKS32-FOC", "name": "LKS32-FOC", "mcu": "LKS32MC07x", "axf": "lks07x_Project.axf", "status": "sampling", "bindings": []}],
+    "signals": [{"id": "sig_mcu1_motor_rpm", "category": "variable", "addr_hex": "0x200001A4", "type_str": "u32", "phys_value": 1200.0, "unit": "rpm"}],
+    "links": [{"source_id": "mcu1", "status": "sampling", "debugger": {}, "machine": {}, "mcu": {}, "signals": {"total": 1, "registers": 0, "variables": 1}}],
+    "capture": {"sampler": {"running": true, "rate": 200}, "recorder": {"active": true, "count": 4096}, "cache": {"enabled": true}},
+    "counts": {"debuggers": 1, "debuggers_online": 1, "mcus": 1, "machines": 1, "signals": 1, "registers": 0, "variables": 1}
+  }
 }
 ```
 
 - `mode:"live"` 表示从当前 `SourceManager` 只读推导；P2 接通事件日志后变为 `mode:"log"`，`seq` 才有意义；
+- `chain` 反映真实分层信号链：`sources`（全部已注册信号源/调试器，含空闲项与实时速率/丢点/状态）、`mcus`（MCU 型号库 + `target` cfg + SVD/寄存器表 + 实测芯片 ID）、`machines`（全部机器型号/机型 + AXF + 绑定状态）、`signals`（区分 `register` 外设寄存器/SFR 与 `variable` RAM 变量，附带实时值与波/表/写角色）、`links`（端到端链路 `信号源 → 机器型号 → MCU型号 → 寄存器/信号`）、`capture`（采样器/录制/缓存状态）；
 - `runtime.readers` 是按 `(device, rate)` 合并后的读计划；`regions[].words` 是 4 字节字数；
 - `runtime.errors` 阻断 `valid`，`warnings` 只提示。常见 warning：`unresolved`（符号丢失）、
   `probe_shared`（两台 enabled 的 openocd 用了同一颗探针；P2 连接态明确后升级为 error）；
-- `GET /api/pipeline/history` 在 `live` 模式返回空数组，`log` 模式返回最近事件（含 `prev`）；
-- 当前没有 `POST /api/pipeline/append` 路由；写入要等 P2 的显式开关。
+- `GET /api/pipeline/history` 在 `live` 模式返回空数组，`log` 模式返回最近事件（含 `prev`）。
 
 ### 5.8 Pipeline 写入 / 样本 / 录制（P2 / P3）
 

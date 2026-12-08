@@ -15,8 +15,11 @@
       header: magic(4s)="MSMC", version(H), channels(H), seq(I),
               start_ms(d), count(I), reserved(I)   # struct "<4sHHIdII"
       ts:     int32 offset_ms * (count-1)          # 相对 start_ms 的毫秒偏移
-      data:   int32 values[count * channels]       # 行优先
+      data:   int32 values[count * channels]       # 行优先，浮点列保存 IEEE754 bits
+      nulls:  ceil(count * channels / 8) bytes   # V2：行优先、字节内低位在前，1 表示缺失
 
+  V1 不含 nulls；整数列无法区分原来的占位与同值整数，只能按原值读。
+  V2 缺失位置的 data 写 0，nulls 末字节的未用位也写 0。
   整个 header+payload 用 stdlib zlib 压缩后落盘，临时文件 + os.replace 原子替换。
 - 总容量默认 4 GB（可配）。超限清理顺序：
     1. 已结束且未“固定”的会话，按创建时间从旧到新；
@@ -50,7 +53,8 @@ import zlib
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 MAGIC = b"MSMC"
-CACHE_VERSION = 1
+LEGACY_BLOCK_VERSION = 1
+CACHE_VERSION = 2
 BLOCK_HEADER = struct.Struct("<4sHHIdII")
 # magic, version, channels, block seq, start_ms, count, reserved
 DEFAULT_LIMIT_BYTES = 4096 * 1024 * 1024
@@ -128,48 +132,67 @@ def _sig_key(signals: Sequence[Dict[str, Any]]) -> Tuple[Any, ...]:
                  for s in signals)
 
 
-def read_block(path: str) -> List[List[Any]]:
-    """读取/解压一个块，返回 ``[[t_ms, [v...]], ...]``。供测试与内部使用。"""
+def _read_block_layout(path: str):
+    """校验压缩流及块布局，返回未解包的数据和各部分位置。"""
     with open(path, "rb") as f:
-        raw = zlib.decompress(f.read())
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(f.read())
+    if not decoder.eof or decoder.unused_data:
+        raise ValueError("invalid compressed block length")
     if len(raw) < BLOCK_HEADER.size:
         raise ValueError("block too short")
-    magic, version, channels, _seq, start_ms, count, _reserved = \
-        BLOCK_HEADER.unpack_from(raw, 0)
+    header = BLOCK_HEADER.unpack_from(raw)
+    magic, version, channels, _seq, start_ms, count, reserved = header
     if magic != MAGIC:
         raise ValueError("bad block magic")
-    if version != CACHE_VERSION:
+    if version not in (LEGACY_BLOCK_VERSION, CACHE_VERSION):
         raise ValueError("unsupported block version %s" % version)
-    if channels <= 0 or count < 0:
+    if not channels or not count or reserved or not math.isfinite(start_ms):
         raise ValueError("bad block header")
-    off = BLOCK_HEADER.size
-    n_delta = max(0, count - 1)
-    offsets: Tuple[int, ...] = ()
-    if n_delta:
-        need = n_delta * 4
-        if len(raw) < off + need:
-            raise ValueError("truncated timestamp block")
-        offsets = struct.unpack_from("<%di" % n_delta, raw, off)
-        off += need
+    data_off = BLOCK_HEADER.size + (count - 1) * 4
     n_val = count * channels
-    need = n_val * 4
-    if len(raw) < off + need:
-        raise ValueError("truncated sample block")
-    vals = struct.unpack_from("<%di" % n_val, raw, off) if n_val else ()
+    null_off = data_off + n_val * 4
+    has_nulls = version == CACHE_VERSION
+    expected_size = null_off + ((n_val + 7) // 8 if has_nulls else 0)
+    if len(raw) != expected_size:
+        raise ValueError("bad block payload length")
+    if has_nulls and n_val % 8 and raw[-1] >> (n_val % 8):
+        raise ValueError("nonzero missing bitmap padding")
+    return raw, header, data_off, null_off
+
+
+def read_block(path: str) -> List[List[Any]]:
+    """返回 ``[[t_ms, [int32 | None, ...]], ...]``，浮点列仍以 bits 返回。"""
+    raw, header, data_off, null_off = _read_block_layout(path)
+    _, version, channels, _, start_ms, count, _ = header
+    offsets = struct.unpack_from("<%di" % (count - 1), raw, BLOCK_HEADER.size)
+    vals = struct.unpack_from("<%di" % (count * channels), raw, data_off)
+    bitmap = memoryview(raw)[null_off:] if version == CACHE_VERSION else None
+    has_missing = bitmap is not None and any(bitmap)
     rows: List[List[Any]] = []
+    last_offset = 0
     for i in range(count):
-        t = float(start_ms) + (float(offsets[i - 1]) if i else 0.0)
+        offset = offsets[i - 1] if i else 0
+        if offset < last_offset:
+            raise ValueError("nonmonotonic timestamp offsets")
+        last_offset = offset
         base = i * channels
-        rows.append([t, list(vals[base:base + channels])])
+        values: List[Optional[int]] = list(vals[base:base + channels])
+        if has_missing:
+            for j in range(channels):
+                pos = base + j
+                if bitmap[pos >> 3] & (1 << (pos & 7)):
+                    if values[j] != 0:
+                        raise ValueError("nonzero missing sample")
+                    values[j] = None
+        rows.append([start_ms + offset, values])
     return rows
 
 
 def block_header(path: str) -> Dict[str, Any]:
-    """只解压并返回块头信息（测试/诊断用）。"""
-    with open(path, "rb") as f:
-        raw = zlib.decompress(f.read())
-    magic, version, channels, seq, start_ms, count, reserved = \
-        BLOCK_HEADER.unpack_from(raw, 0)
+    """返回块头信息（测试/诊断用）。"""
+    raw, header, _, _ = _read_block_layout(path)
+    magic, version, channels, seq, start_ms, count, reserved = header
     return {
         "magic": magic, "version": version, "channels": channels, "seq": seq,
         "start_ms": start_ms, "count": count, "reserved": reserved,
@@ -305,13 +328,13 @@ class RecordCache:
         if not self.enabled or self._closed:
             return
         try:
-            vals: List[int] = []
+            vals: List[Optional[int]] = []
             for v in values:
-                if v is None:
-                    # 浮点 NaN/Inf 在 Signal.decode 里变成 None；缓存用 NaN bits 占位
-                    vals.append(struct.unpack("<i", struct.pack("<f", float("nan")))[0])
+                if v is None or (isinstance(v, float) and not math.isfinite(v)):
+                    # 信号源缺帧和无效浮点值均由缺失位图表示，不占用任何整数值。
+                    vals.append(None)
                 elif isinstance(v, float):
-                    # 浮点通道按 IEEE754 raw bits 存 int32，window 读取时再解码
+                    # 浮点通道按 IEEE754 raw bits 存 int32，window 读取时再解码。
                     vals.append(struct.unpack("<i", struct.pack("<f", v))[0])
                 else:
                     vals.append(_clamp_int32(v))
@@ -404,7 +427,7 @@ class RecordCache:
             self._safe_flush_locked()
             self._finish_current_locked(clearable_if_unsaved=True)
 
-    def _accept_sample_locked(self, t_ms: float, vals: List[int]) -> None:
+    def _accept_sample_locked(self, t_ms: float, vals: List[Optional[int]]) -> None:
         # 配置变了：先把旧会话尾部写完，再结束旧会话；新会话在下一块开始时创建。
         if self._desired_key != self._active_key:
             self._safe_flush_locked()
@@ -553,7 +576,6 @@ class RecordCache:
         name = "blk-%06d.bin" % seq
         path = os.path.join(sess["dir"], name)
         start_ms = float(rows[0][0])
-        end_ms = float(rows[-1][0])
         count = len(rows)
         offsets = []
         for t, _vals in rows[1:]:
@@ -563,33 +585,35 @@ class RecordCache:
             if offsets and off < offsets[-1]:
                 off = offsets[-1]
             offsets.append(off)
+        end_ms = start_ms + (offsets[-1] if offsets else 0)
         flat: List[int] = []
+        nulls = bytearray((count * channels + 7) // 8)
         mins = [None] * channels
         maxs = [None] * channels
-        sig_meta = sess.get("signals") or []
-        float_flags = [bool(s.get("float")) for s in sig_meta]
+        float_flags = [bool(s.get("float")) for s in sess["signals"]]
         for _t, vals in rows:
-            vals = vals[:channels]
-            if len(vals) < channels:
-                vals = list(vals) + [0] * (channels - len(vals))
             for i, v in enumerate(vals):
-                iv = _clamp_int32(v)
-                flat.append(iv)
-                real: Any = iv
-                if i < len(float_flags) and float_flags[i]:
-                    real = struct.unpack("<f", struct.pack("<i", iv))[0]
+                real = v
+                if v is not None and float_flags[i]:
+                    real = struct.unpack("<f", struct.pack("<i", v))[0]
                     if not math.isfinite(real):
-                        continue
+                        real = None
+                if real is None:
+                    pos = len(flat)
+                    nulls[pos >> 3] |= 1 << (pos & 7)
+                    flat.append(0)
+                    continue
+                flat.append(v)
                 if mins[i] is None or real < mins[i]:
                     mins[i] = real
                 if maxs[i] is None or real > maxs[i]:
                     maxs[i] = real
-        payload = BLOCK_HEADER.pack(MAGIC, CACHE_VERSION, channels, seq,
-                                    start_ms, count, 0)
-        if offsets:
-            payload += struct.pack("<%di" % len(offsets), *offsets)
-        if flat:
-            payload += struct.pack("<%di" % len(flat), *flat)
+        payload = b"".join((
+            BLOCK_HEADER.pack(MAGIC, CACHE_VERSION, channels, seq, start_ms, count, 0),
+            struct.pack("<%di" % len(offsets), *offsets),
+            struct.pack("<%di" % len(flat), *flat),
+            nulls,
+        ))
         comp = zlib.compress(payload, 6)
         tmp = path + ".tmp"
         try:
@@ -1020,15 +1044,17 @@ class RecordCache:
                         "start": None, "end": None, "count": 0,
                         "returned": 0, "decimated": False}
             base = self._rebase_base(sess)
+            # 入参是 rebase 之后的时间轴，要补 base 换回块里的原始时间；
+            # 缺省值直接取会话元数据（本来就是原始时间），不能再加一次
+            # —— 否则恢复的会话默认窗口整体偏移一个 t0，取不到任何点。
             try:
-                start = float(start) if start is not None else float(sess.get("start") or 0)
-                end = float(end) if end is not None else float(sess.get("end") or 0)
+                start = (float(start) + base) if start is not None \
+                    else float(sess.get("start") or 0)
+                end = (float(end) + base) if end is not None \
+                    else float(sess.get("end") or 0)
             except (TypeError, ValueError):
                 start = float(sess.get("start") or 0)
                 end = float(sess.get("end") or 0)
-            # 调用方用的是 rebase 之后的时间轴；读块时换回原始时间
-            start += base
-            end += base
             if end < start:
                 start, end = end, start
             samples: List[List[Any]] = []
@@ -1043,7 +1069,9 @@ class RecordCache:
                 except Exception as exc:
                     self.error = "读块失败 %s: %s" % (block.get("file"), exc)
                     continue
-                for row in rows:
+                for k, row in enumerate(rows):
+                    if k % 5000 == 4999:
+                        time.sleep(0)   # 长循环让出 GIL，别饿住采样线程
                     if start <= row[0] <= end:
                         samples.append([row[0] - base, row[1]])
             total = len(samples)

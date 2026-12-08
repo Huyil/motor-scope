@@ -92,7 +92,12 @@ class MultiSourceTest(unittest.TestCase):
             self.app.manager.sources.pop("slow", None)
 
     def test_connect_error_stays_on_that_source(self) -> None:
-        inst = self.app.manager.primary()
+        # 显式用 openocd 源，避免受“当前机型是 CH906A（attach）”影响
+        added = self.app.manager.add_source({
+            "label": "err-probe", "kind": "openocd", "rate": 100,
+            "connection": {"serial": "SN-ERR"},
+        })
+        inst = self.app.manager.get(str(added["source"]["id"]))
         self.assertIsNotNone(inst)
 
         def boom(*_a, **_k):

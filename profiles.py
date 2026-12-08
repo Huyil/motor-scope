@@ -436,6 +436,8 @@ def summary(meta: Dict[str, Any], root: str = ROOT) -> Dict[str, Any]:
         "flash": dict(meta.get("flash") or {}),
         "source_header": host_path(str(src.get("header") or "")),
         "source_svd": host_path(str(src.get("svd") or "")),
+        "source_table": host_path(str(src.get("table") or "")),
+        "source_map": host_path(str(src.get("map") or "")),
         "available": available,
         "variables": int(counts.get("variables") or 0),
         "peripherals": int(counts.get("peripherals") or 0),

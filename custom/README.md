@@ -69,6 +69,12 @@ start_ch906a_scope.cmd
 它会占用 `COM21`（可用 `CH906_PORT` 覆盖），监听 TCL `6767` 与面板 `6768`。
 MotorScope 里对应 `profiles/CH906A`（SFR `0x4000_0000` 起 10 个寄存器）。
 
+> **源必须是 `attach`（TCL 桥），不能用 `openocd`。** CH906A 是串口电池模拟器，
+> 只有 `read_memory`/`mww` 这条桥协议；用 openocd + DAP 探针去读 `0x4000_0000`
+> 永远读不到数据（DAP 根本不连这台设备）。
+> 机型 `launch` 配了 `--tcl-port {port}` 时，迁移/新建源会使用桥默认端口
+> **6767**（不是 OpenOCD 的 6666）。
+
 > 安全：默认锁定远端测量（`SENSE` 只能为关）。没有接 Sense 四线时开启远端测量，
 > 输出瞬间可能升到 21V。见 `ch906a.conf`。
 
