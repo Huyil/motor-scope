@@ -2226,6 +2226,7 @@ class SourceWorker(threading.Thread):
                     continue
                 reopen = None
                 failures = 0
+                attempts = 0
                 drop_times = []
                 next_due = 0.0
             if not inst.connected or inst.backend is None or not getattr(inst, "enabled", True):
@@ -4605,6 +4606,9 @@ class SourceManager:
             with inst.lock:
                 inst.backend = src
                 inst.connected = True
+                inst.error = ""
+                inst._error_since = 0.0
+                inst._last_rebuild = time.monotonic()
                 inst.recoveries = int(getattr(inst, "recoveries", 0)) + 1
                 inst.last_values.clear()
                 inst.last_read_at = None
@@ -4618,19 +4622,51 @@ class SourceManager:
             return "opened"
 
     def _restart_openocd(self, old: OpenOcdSource, port: int = 0) -> OpenOcdSource:
+        """按原探针序列号重建 OpenOCD 会话；遇适配器报错时允许同探针 v1/v2 后端兜底。
+
+        严格钉死 ``old.proc.serial``（绝不放宽到空 serial 或换别的探针），但在
+        CMSIS-DAPv2 端点卡死报 ``CMD_INFO failed`` 时，会像首次连接一样尝试
+        ``cmsis-dap.cfg`` ↔ ``cmsis-dap-v1.cfg`` 与序列号大小写变体。
+        """
         p = old.proc
-        proc = ocd.OcdProcess(p.paths, port=port, serial=p.serial, verbose=p.verbose)
-        try:
-            client = proc.start(require_cpuid=True)
-            src = OpenOcdSource(proc, client)
-            src.cpuid = old.cpuid
-            src.max_gap, src.max_words = old.max_gap, old.max_words
-            src.region_cost, src.word_cost = old.region_cost, old.word_cost
-            src.calibrated = old.calibrated
-            return src
-        except Exception:
-            proc.stop()
-            raise
+        ifaces = [p.paths.iface] + _cmsis_dap_iface_alternates(p.paths.iface)
+        serials = _serial_case_variants(p.serial)
+        proc = None
+        client = None
+        last_exc: Optional[BaseException] = None
+        for iface_idx, cand_iface in enumerate(ifaces):
+            for serial_idx, cand_serial in enumerate(serials):
+                cand_paths = ocd.OcdPaths(
+                    p.paths.exe, p.paths.scripts, cand_iface, p.paths.target)
+                cand = ocd.OcdProcess(
+                    cand_paths, port=port, serial=cand_serial, verbose=p.verbose)
+                try:
+                    cand_client = cand.start(require_cpuid=True)
+                except Exception as exc:
+                    cand.stop()
+                    last_exc = exc
+                    if not _is_adapter_retryable(exc):
+                        raise
+                    continue
+                proc, client = cand, cand_client
+                if iface_idx or serial_idx:
+                    try:
+                        self.app.add_log(
+                            "自动重连切换 CMSIS-DAP 后端：%s · S/N %s"
+                            % (os.path.basename(cand_iface), cand_serial))
+                    except Exception:
+                        pass
+                break
+            if proc is not None:
+                break
+        if proc is None or client is None:
+            raise (last_exc or ocd.OcdError("自动重连 OpenOCD 失败"))
+        src = OpenOcdSource(proc, client)
+        src.cpuid = old.cpuid
+        src.max_gap, src.max_words = old.max_gap, old.max_words
+        src.region_cost, src.word_cost = old.region_cost, old.word_cost
+        src.calibrated = old.calibrated
+        return src
 
     def _start_worker(self, inst: SourceInstance) -> None:
         self._stop_worker(inst)

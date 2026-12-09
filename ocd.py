@@ -529,8 +529,13 @@ class OcdProcess:
         last_err = ""
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
-                raise OcdError("OpenOCD 已退出 (code=%s)\n%s"
-                               % (self.proc.returncode, "\n".join(self.log_tail(30))))
+                # 等日志读取线程把最后几行（如 CMD_INFO failed）收完再拼错
+                if self._reader is not None:
+                    self._reader.join(timeout=0.2)
+                fatal = self._adapter_fatal_line()
+                head = ("CMSIS-DAP 适配器初始化失败: %s (code=%s)" % (fatal, self.proc.returncode)) if fatal else (
+                    "OpenOCD 已退出 (code=%s)" % self.proc.returncode)
+                raise OcdError("%s\n%s" % (head, "\n".join(self.log_tail(30))))
             # CMD_INFO/claim 失败时 OpenOCD 可能仍挂在 server loop 里不退出，
             # 干等 15s 超时没意义；识别到就立刻抛，交给上层换后端/序列号。
             fatal = self._adapter_fatal_line()

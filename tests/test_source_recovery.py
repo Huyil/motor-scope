@@ -204,6 +204,68 @@ class SourceRecoveryTest(unittest.TestCase):
         self.assertFalse(inst.recovering)
         self.assertEqual(inst.error, "")
 
+    def test_delayed_recovery_does_not_immediately_self_kill(self) -> None:
+        """重连耗时/退避 >= 5 秒后刚连上时，不能被 stuck 兜底在首次读取前误杀。"""
+        inst = self._inst()
+        self.app.manager._attach_session = lambda _inst, _payload: self._healthy(22)
+        reopen = self.app.manager._begin_source_recovery(inst.worker, inst.backend)
+        # 模拟已经退避超过 5 秒并带着上次重连失败的 error
+        inst.error = "OpenOCD 已退出 (code=1)"
+        inst._error_since = time.monotonic() - 15.0
+        inst._last_rebuild = time.monotonic() - 15.0
+
+        self.assertEqual(self.app.manager._try_source_recovery(inst.worker, reopen), "opened")
+        self.assertTrue(inst.connected)
+        self.assertEqual(inst.error, "", "重连成功打开后端后应清空旧错误")
+        self.assertEqual(inst._error_since, 0.0, "重连成功后应清零 _error_since，避免触发 stuck 误杀")
+        self.assertLess(time.monotonic() - inst._last_rebuild, 2.0)
+
+    def test_restart_openocd_falls_back_to_alternate_dap_iface_with_same_serial(self) -> None:
+        """自动重连遇到 CMD_INFO failed 时，同探针应尝试切换 v2/v1 后端 cfg。"""
+        iface_dir = os.path.join(self.tmp, "interface")
+        os.makedirs(iface_dir, exist_ok=True)
+        v2 = os.path.join(iface_dir, "cmsis-dap.cfg")
+        v1 = os.path.join(iface_dir, "cmsis-dap-v1.cfg")
+        for p in (v2, v1):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("adapter driver cmsis-dap\n")
+
+        old_paths = ocd.OcdPaths("openocd.exe", self.tmp, v2, "n32g003.cfg")
+        old_proc = ocd.OcdProcess(old_paths, port=0, serial="9CF28F062290")
+        old_src = scope_server.OpenOcdSource(old_proc, _StubClient())
+
+        tried = []
+        orig_cls = ocd.OcdProcess
+
+        class FakeProc:
+            def __init__(self, paths, port=0, verbose=False, serial=""):
+                self.paths = paths
+                self.port = port
+                self.verbose = verbose
+                self.serial = serial
+
+            def start(self, timeout=15.0, require_cpuid=True):
+                tried.append((os.path.basename(self.paths.iface), self.serial))
+                if os.path.basename(self.paths.iface) == "cmsis-dap.cfg":
+                    raise ocd.OcdError("CMSIS-DAP 适配器初始化失败: Error: CMSIS-DAP command CMD_INFO failed.")
+                return _StubClient(value=42)
+
+            def stop(self):
+                pass
+
+        ocd.OcdProcess = FakeProc
+        try:
+            new_src = self.app.manager._restart_openocd(old_src, port=0)
+        finally:
+            ocd.OcdProcess = orig_cls
+
+        self.assertEqual(os.path.basename(new_src.proc.paths.iface), "cmsis-dap-v1.cfg")
+        self.assertEqual(new_src.proc.serial.lower(), "9cf28f062290")
+        # 绝不放宽到空 serial
+        self.assertTrue(all(serial for _iface, serial in tried))
+        self.assertIn("cmsis-dap.cfg", [i for i, _ in tried])
+        self.assertIn("cmsis-dap-v1.cfg", [i for i, _ in tried])
+
 
 if __name__ == "__main__":
     unittest.main()

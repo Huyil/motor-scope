@@ -4819,7 +4819,7 @@
           if (!S.activeSource || !sourceInfo(S.activeSource)) {
             S.activeSource = S.primarySource || (S.sources[0] && S.sources[0].id) || '';
           }
-          S.machineCardKey = '';
+          // 交给 renderMachineCards 自己比对展示字段 key，避免无变化时整块重建 DOM
           renderSourceHeros();
           renderSourceChips();
           renderMachineBindingUI();
@@ -5537,29 +5537,8 @@
     const box = D.machineCards;
     if (!box) return;
     const cards = machineCardsData();
-    const key = JSON.stringify({
-      active: [S.profiles.active, S.activeSource],
-      cards: cards.map(({ prof, bindings }) => [
-        prof ? prof.id : '', prof ? prof.name : '', prof ? prof.mcu : '',
-        prof ? prof.variables : 0, prof ? prof.peripherals : 0,
-        (bindings || []).map((b) => [
-          b.id, b.label, b.kind, b.connected, b.recovering, b.error,
-          b.drops || 0, b.recoveries || 0,
-          b.color, b.rate_actual, b.rate, b.enabled,
-          b.debugger || '', b.machine || b.profile || '',
-          b.panel_url || '', b.panel_running ? 1 : 0, b.tcl || '']),
-      ]),
-    });
-    if (key === S.machineCardKey) return;
-    S.machineCardKey = key;
-    box.innerHTML = '';
-    for (const { prof, bindings } of cards) {
-      const el = document.createElement('div');
-      const pid = prof ? String(prof.id) : '';
+    const prepared = cards.map(({ prof, bindings }) => {
       const list = bindings || [];
-      // 卡片操作“当前”绑定（机型唯一：每机型 ≤1 条）。
-      // 调试器可被多个机型指定：若它正在为别的机型采样，连接会被服务端拒绝，
-      // 这里提前把“占用中”标到按钮 title 上。
       const cur = list.find((b) => b.id === S.activeSource) || list[0] || null;
       let busyBy = '';
       if (cur && !cur.connected) {
@@ -5573,6 +5552,32 @@
           }
         }
       }
+      return { prof, list, cur, busyBy };
+    });
+    // key 只放卡片 DOM 实际渲染出来的字段：不再把每秒都在波动的 rate_actual /
+    // drops / recoveries / tcl 塞进 key，避免 #machineCards 每秒被清空重建导致
+    // 按钮难点击、tooltip 闪烁。
+    const key = JSON.stringify({
+      active: [S.profiles.active, S.activeSource],
+      cards: prepared.map(({ prof, cur, busyBy }) => [
+        prof ? prof.id : '', prof ? prof.name : '', prof ? prof.mcu : '',
+        prof ? prof.variables : 0, prof ? prof.peripherals : 0,
+        prof && prof.flash ? (prof.flash.tool || '') : '',
+        busyBy,
+        cur ? [
+          cur.id, cur.label, cur.kind, !!cur.connected, !!cur.recovering,
+          cur.enabled !== false, cur.color || '',
+          cur.error ? brief(String(cur.error)) : '',
+          cur.panel_url || '', cur.panel_running ? 1 : 0,
+        ] : null,
+      ]),
+    });
+    if (key === S.machineCardKey) return;
+    S.machineCardKey = key;
+    box.innerHTML = '';
+    for (const { prof, list, cur, busyBy } of prepared) {
+      const el = document.createElement('div');
+      const pid = prof ? String(prof.id) : '';
       const active = list.length
         ? !!cur && cur.id === S.activeSource
         : !!(pid && pid === String(S.profiles.active || ''));
